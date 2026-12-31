@@ -139,10 +139,10 @@ bool submit(const void * owner, ggml_backend_t backend, const ggml_tensor * logi
 void * ggml_cuda_muse38kn_sampling_proc(const char * name) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     using namespace muse38kn_sampling;
-    if (!std::strcmp(name, "muse38kn_sample_begin_v1")) return reinterpret_cast<void *>(begin);
-    if (!std::strcmp(name, "muse38kn_sample_end_v1")) return reinterpret_cast<void *>(end);
-    if (!std::strcmp(name, "muse38kn_sample_get_v1")) return reinterpret_cast<void *>(read);
-    if (!std::strcmp(name, "muse38kn_sample_submit_v1")) return reinterpret_cast<void *>(submit);
+    if (!std::strcmp(name, "muse38kn_sample_begin_v1")) return reinterpret_cast<void *>(muse38kn_sampling::begin);
+    if (!std::strcmp(name, "muse38kn_sample_end_v1")) return reinterpret_cast<void *>(muse38kn_sampling::end);
+    if (!std::strcmp(name, "muse38kn_sample_get_v1")) return reinterpret_cast<void *>(muse38kn_sampling::read);
+    if (!std::strcmp(name, "muse38kn_sample_submit_v1")) return reinterpret_cast<void *>(muse38kn_sampling::submit);
 #else
     (void) name;
 #endif
