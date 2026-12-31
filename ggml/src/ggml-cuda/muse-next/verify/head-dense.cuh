@@ -45,7 +45,7 @@ bool muse38kn_head_project_dense(ggml_backend_cuda_context & ctx, const ggml_ten
     const auto stream = ctx.stream();
     const int panels = (n + 7)/8;
     ggml_cuda_pool_alloc<int4> act(ctx.pool(), size_t(k/256)*panels*MMQ_FEW_Q8_1_INT4);
-    quantize_mmq_few_q8_1_cuda(x->data, x->type, act.get(), mmq_get_q8_1_ds_layout(w->type),
+    quantize_mmq_few_q8_1_cuda(x->data, x->type, act.get(), MMQ_Q8_1_DS_LAYOUT_D4,
         false, k, k, int64_t(k)*n, int64_t(k)*n, n, 1, 1, stream);
     CUDA_CHECK(cudaGetLastError());
     const auto * weights = static_cast<const char *>(w->data);

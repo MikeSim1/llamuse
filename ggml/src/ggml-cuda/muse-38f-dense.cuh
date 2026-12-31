@@ -132,7 +132,8 @@ static bool launch_layout(ggml_backend_cuda_context & ctx, const ggml_tensor * w
     } else {
         // Reuse ggml's lane-major Q8 quantizer. DS4 preserves the rounded
         // activation sums used for IQ1_S, all other formats here use D4.
-        quantize_mmq_few_q8_1_cuda(x->data, x->type, act.get(), mmq_get_q8_1_ds_layout(T),
+        quantize_mmq_few_q8_1_cuda(x->data, x->type, act.get(),
+                                  T == GGML_TYPE_IQ1_S ? MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4,
                                   false, k, k, int64_t(k)*n, int64_t(k)*n, n, 1, 1, stream);
     }
     CUDA_CHECK(cudaGetLastError());

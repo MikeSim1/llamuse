@@ -1,6 +1,7 @@
 #pragma once
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "../../mmq-few.cuh"
 namespace muse_verify {
 inline bool get_head_scale(const ggml_tensor * node, const ggml_tensor * from, float & scale, float & bias) {
     if (node->op != GGML_OP_SCALE || node->src[0] != from ||
@@ -95,7 +96,7 @@ int muse38kn_fuse_head(ggml_backend_cuda_context & ctx, const ggml_cgraph * grap
     const int n = int(mat->ne[1]);
     const bool few = (mode & 1) == 0 && ggml_cuda_should_use_mmq_few(w, x, nullptr, mat, dev.cc);
     if (ggml_cuda_should_use_mmf(w->type, dev.cc, dev.warp_size, w->ne, w->nb, n, false) ||
-        (!few && (ggml_cuda_should_use_mmvf(w, x->type, dev.cc, dev.warp_size, n, false) ||
+        (!few && (ggml_cuda_should_use_mmvf(w, x, mat->type, dev.cc, dev.warp_size, n, false) ||
             !(mode & 2) || !ggml_cuda_should_use_mmq(w->type, dev.cc, n, 0)))) {
         return 0;
     }

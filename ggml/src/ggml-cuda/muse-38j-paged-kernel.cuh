@@ -344,9 +344,9 @@ void attention(source src, input in, int pages, muse38j_split::partition part, f
             A weights;
 #pragma unroll
             for (int j = 0; j < A::ne; ++j) {
-                const float next = j%2 == 0 ? next0 : next1;
-                const float w0 = next == -CUDART_INF_F ? 0.0f : __expf(score.x[2*j] - next);
-                const float w1 = next == -CUDART_INF_F ? 0.0f : __expf(score.x[2*j + 1] - next);
+                const float next_max = j%2 == 0 ? next0 : next1;
+                const float w0 = next_max == -CUDART_INF_F ? 0.0f : __expf(score.x[2*j] - next_max);
+                const float w1 = next_max == -CUDART_INF_F ? 0.0f : __expf(score.x[2*j + 1] - next_max);
                 weights.x[j] = __floats2half2_rn(w0, w1);
                 if (j%2 == 0) tile_sum0 += w0 + w1;
                 else          tile_sum1 += w0 + w1;
