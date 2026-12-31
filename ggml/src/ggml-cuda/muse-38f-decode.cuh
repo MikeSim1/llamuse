@@ -1,4 +1,6 @@
 #pragma once
+#include "mma.cuh"
+#include "quantize-unpack.cuh"
 #include "muse-38g-register.cuh"
 
 // Canonical GGUF blocks to one lane's K32 MMA fragment. No persistent repack,
