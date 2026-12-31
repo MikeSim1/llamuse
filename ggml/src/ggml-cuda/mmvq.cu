@@ -1187,7 +1187,7 @@ void ggml_cuda_mul_mat_vec_q(
 
     if (src0->type == GGML_TYPE_IQ1_M && !ids && !fusion && ne00 == 6656 &&
         muse_38f::canonical(ctx, src0, src1, dst) &&
-        muse_38f::launch_iq1m_small(src0->data, src1_q8_1_d, dst_d, int(ne01), native ? -int(s01) : int(s01),
+        muse_38f::launch_iq1m_small(src0->data, src1_q8_1_d, static_cast<float *>(dst_d), int(ne01), native ? -int(s01) : int(s01),
                                    int(stride_col_y), int(stride_col_dst), int(ncols_dst), stream)) {
         muse_38f::audit(src0, int(ncols_dst), "iq1m-dp4a");
         return;
