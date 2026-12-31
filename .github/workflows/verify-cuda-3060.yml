@@ -46,6 +46,7 @@ jobs:
           key: cuda-sm86-ccache-${{ github.sha }}
           restore-keys: |
             cuda-sm86-ccache-
+          save-always: true
 
       - name: Configure and build llama-server (CUDA sm_86)
         env:

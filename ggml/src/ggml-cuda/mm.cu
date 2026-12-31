@@ -127,7 +127,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
             if (prefill ? muse_38f::iq1m_prefill::run(ctx, cublas_h, src0, src1, dst)
                         : muse_38f::iq1m_direct::run(ctx, cublas_h, src0, src1, dst)) {
                 muse_38f::audit(src0, int(ne11), prefill ? "prefill-iq1m" : "iq1m-mma");
-                return;
+                return false;
             }
         }
     }
