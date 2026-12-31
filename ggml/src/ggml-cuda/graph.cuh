@@ -10,6 +10,8 @@
 #include <vector>
 
 #ifdef USE_CUDA_GRAPH
+#include "muse-38g-graph-state.cuh"
+#include "muse-next/verify/burst.cuh"
 // cudaGraphExecUpdate keeps stale kernel cluster dims (cuBLAS sm90), re-instantiate when they change
 // TODO: add a test, fails on H100 (driver 590.48.01, CUDA runtime 12.9.79, cuBLAS 12.9.1.4) for F16 MUL_MAT with
 //       ne01 1200 <-> 1040 (k=768, n=1024) between graph updates, see https://github.com/ggml-org/llama.cpp/pull/31284
@@ -48,6 +50,10 @@ struct ggml_cuda_graph {
     }
     // the ggml graph is captured as a series of CUDA graphs, so the GPU can run one chunk while the next is enqueued
     std::vector<ggml_cuda_graph_instance> instances;
+#ifdef MUSE_38KN_BURST_GRAPH
+    muse38kn_burst::graph_cache conditional_burst;
+#endif
+    std::unordered_map<int, muse_38g_graph_segment> muse_segments;
     size_t num_nodes = 0;
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;

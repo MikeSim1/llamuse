@@ -375,6 +375,35 @@ static void test_utf8_boundary_detection() {
     GGML_ASSERT(common_utf8_is_complete(std::string("hello\xC3\xA9", 7)));    // ASCII + complete 2-byte
 }
 
+static void test_reasoning_budget_greedy_horizon() {
+    auto * sampler = common_reasoning_budget_init(nullptr, {{100}}, {{101}}, {102, 101}, 2);
+    GGML_ASSERT(common_reasoning_budget_allows_greedy_rows(sampler, 2));
+    GGML_ASSERT(!common_reasoning_budget_allows_greedy_rows(sampler, 3));
+
+    llama_sampler_accept(sampler, 100);
+    GGML_ASSERT(common_reasoning_budget_allows_greedy_rows(sampler, 1));
+    GGML_ASSERT(!common_reasoning_budget_allows_greedy_rows(sampler, 2));
+    llama_sampler_accept(sampler, 101);
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+    GGML_ASSERT(common_reasoning_budget_allows_greedy_rows(sampler, 2));
+    GGML_ASSERT(!common_reasoning_budget_allows_greedy_rows(sampler, 3));
+
+    llama_sampler_accept(sampler, 100);
+    llama_sampler_accept(sampler, 50);
+    GGML_ASSERT(common_reasoning_budget_allows_greedy_rows(sampler, 0));
+    GGML_ASSERT(!common_reasoning_budget_allows_greedy_rows(sampler, 1));
+    llama_sampler_accept(sampler, 51);
+    GGML_ASSERT(!common_reasoning_budget_allows_greedy_rows(sampler, 0));
+    llama_sampler_free(sampler);
+
+    sampler = common_reasoning_budget_init(nullptr, {{100}}, {{101}}, {102, 101}, 0);
+    GGML_ASSERT(common_reasoning_budget_allows_greedy_rows(sampler, 0));
+    GGML_ASSERT(!common_reasoning_budget_allows_greedy_rows(sampler, 1));
+    llama_sampler_accept(sampler, 100);
+    GGML_ASSERT(!common_reasoning_budget_allows_greedy_rows(sampler, 0));
+    llama_sampler_free(sampler);
+}
+
 int main(void) {
     // Reasoning budget sampler tests
     printf("Testing reasoning budget sampler... ");
@@ -511,8 +540,9 @@ int main(void) {
     test_reasoning_budget_clone_mid_forcing();
     test_reasoning_budget_force_manual();
     test_reasoning_budget_end_match();
+    test_reasoning_budget_greedy_horizon();
 
-    printf("OK (12 tests passed)\n");
+    printf("OK (13 tests passed)\n");
 
     printf("Testing UTF-8 boundary detection... ");
     test_utf8_boundary_detection();

@@ -2,6 +2,8 @@
 #include "common-launch.cuh"
 #include "internal-ops.cuh"
 #include "top-k-mask.cuh"
+#include "top-k.cuh"
+#include "muse-38j-pool.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -977,6 +979,17 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
+    if (muse_kv_stream != nullptr) {
+        CUDA_CHECK(cudaStreamDestroy(muse_kv_stream));
+        CUDA_CHECK(cudaEventDestroy(muse_kv_ready));
+        CUDA_CHECK(cudaEventDestroy(muse_kv_consumed));
+    }
+    for (auto event_handle : muse_38kn_kv_ready) {
+        if (event_handle) CUDA_CHECK(cudaEventDestroy(event_handle));
+    }
+    for (auto event_handle : muse_38kn_kv_consumed) {
+        if (event_handle) CUDA_CHECK(cudaEventDestroy(event_handle));
+    }
     if (event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(event));
     }
@@ -1316,13 +1329,88 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
 }
 
+// Combine the two causal taps without materializing expanded weights or padded input.
+// Preserve the separate roundings of ADD, MUL and ADD in the DFlash2 model graph.
+static __global__ void muse_dflash_conv2(
+        const float * __restrict__ x, const float * __restrict__ dynamic, const float * __restrict__ base,
+        float * __restrict__ dst, int side) {
+    const int col = blockIdx.x*256 + threadIdx.x;
+    const int t = blockIdx.y;
+    const int i = 6656*t + col;
+    const int j = 1664*t + 832*side + col/16;
+    const int k = 13312*side + col;
+    const float a = __fadd_rn(dynamic[j],       base[k]);
+    const float b = __fadd_rn(dynamic[j + 416], base[k + 6656]);
+    const float prev = t > 0 ? x[i - 6656] : 0.0f;
+    dst[i] = __fadd_rn(__fmul_rn(a, x[i]), __fmul_rn(b, prev));
+}
+
+static bool ggml_cuda_muse_conv2_supported(const ggml_tensor * op) {
+    const auto * x = op->src[0];
+    const auto * d = op->src[1];
+    const auto * b = op->src[2];
+    const int side = op->op_params[GGML_INTERNAL_OP_PARAMS];
+    return x && d && b && (side == 0 || side == 1) && ggml_is_matrix(x) && ggml_is_matrix(d) &&
+        x->ne[0] == 6656 && x->ne[1] == 8 && d->ne[0] == 1664 && d->ne[1] == 8 &&
+        b->ne[0] == 6656 && b->ne[1] == 2 && b->ne[2] == 2 && b->ne[3] == 1 &&
+        ggml_are_same_shape(x, op) && ggml_is_contiguous(x) && ggml_is_contiguous(d) &&
+        ggml_is_contiguous(b) && ggml_is_contiguous(op) && x->type == GGML_TYPE_F32 &&
+        d->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+}
+
+static void ggml_cuda_muse_conv2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_cuda_muse_conv2_supported(dst));
+    muse_dflash_conv2<<<dim3(6656/256, 8), 256, 0, ctx.stream()>>>(
+        (const float *) dst->src[0]->data, (const float *) dst->src[1]->data,
+        (const float *) dst->src[2]->data, (float *) dst->data, dst->op_params[GGML_INTERNAL_OP_PARAMS]);
+}
+
 struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
     void (*forward)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 };
 
+// The CPU validates unique slots and supplies only those entries that can
+// differ from identity. Each block owns one disjoint 256-key span.
+static __global__ void muse_group_keys(const int * delta, int * map, int n, int width) {
+    const int group = blockIdx.y;
+    const int base = blockIdx.x*256;
+    const int t = threadIdx.x;
+    map += group*n;
+    delta += group*2*width;
+    map[base+t] = base+t;
+    __syncthreads();
+    if (t < width) {
+        const int slot=delta[t], physical=delta[width+t];
+        if (slot>=base && slot<base+256 && physical>=0 && physical<n) map[slot]=physical;
+    }
+}
+
+static bool ggml_cuda_muse_group_keys_supported(const ggml_tensor * op) {
+    const auto * in=op->src[0];
+    return in && in->type==GGML_TYPE_I32 && op->type==GGML_TYPE_I32 &&
+        ggml_is_matrix(in) && ggml_is_matrix(op) && ggml_is_contiguous(in) && ggml_is_contiguous(op) &&
+        op->ne[0]>=4096 && op->ne[0]<=1048576 && op->ne[0]%256==0 &&
+        (op->ne[1]==4 || op->ne[1]==8) && in->ne[1]==op->ne[1] && in->ne[0]==4*op->ne[1];
+}
+static void ggml_cuda_muse_group_keys(ggml_backend_cuda_context & ctx,ggml_tensor * op) {
+    GGML_ASSERT(ggml_cuda_muse_group_keys_supported(op));
+    static thread_local bool reported=false;
+    if (!reported) {
+        GGML_LOG_INFO("Muse compact group keys active on CUDA%d (%lld rows, %lld host bytes)\n",
+            ctx.device,(long long)op->ne[0],(long long)ggml_nbytes(op->src[0]));
+        reported=true;
+    }
+    muse_group_keys<<<dim3(op->ne[0]/256,op->ne[1]),256,0,ctx.stream()>>>(
+        (const int *)op->src[0]->data,(int *)op->data,(int)op->ne[0],(int)op->ne[1]*2);
+}
+
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+    { "ggml_internal_muse_38j_pool_top_k", ggml_cuda_muse38j_pool_top_k_supported, ggml_cuda_muse38j_pool_top_k },
+    { "ggml_internal_muse_38j_pool_scores", ggml_cuda_muse38j_pool_scores_supported, ggml_cuda_muse38j_pool_scores },
+    { "ggml_internal_muse_group_keys", ggml_cuda_muse_group_keys_supported, ggml_cuda_muse_group_keys },
+    { "ggml_internal_muse_dflash_conv2", ggml_cuda_muse_conv2_supported, ggml_cuda_muse_conv2 },
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS

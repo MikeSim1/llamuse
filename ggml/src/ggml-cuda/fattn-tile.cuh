@@ -468,11 +468,11 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     // Number of values per element of K, quantized data is addressed in blocks.
     constexpr int K_ne = std::is_same_v<T_K, block_q4_0> ? QK4_0 : std::is_same_v<T_K, block_q8_0> ? QK8_0 : 2;
     if constexpr (nbatch_K % K_ne == 0) {
-        flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
+        flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse || DKQ == 128, false, T_K, T_vec_dot>
             (K_h2 + k_KQ_0/K_ne, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
     } else {
         // nbatch_K is not a whole number of blocks, the rest of the offset is passed as the first value to load.
-        flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
+        flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse || DKQ == 128, false, T_K, T_vec_dot>
             (K_h2 + k_KQ_0/K_ne, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows, k_KQ_0 % K_ne);
     }
     __syncthreads();
@@ -594,6 +594,43 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
     }
 
+#if defined(FAST_FP16_AVAILABLE) && __CUDA_ARCH__ == GGML_CUDA_CC_TURING
+    // Shared K/V staging is still the ordinary, untranslated cache. Only
+    // remapped keys need different dot products for different queries.
+    const bool local_tile = bias.muse_tree_local_bounds &&
+        k_VKQ_0 < bias.muse_tree_local_bounds[1] &&
+        k_VKQ_0 + nbatch_fa > bias.muse_tree_local_bounds[0];
+    if constexpr (DKQ == 128 && DV == 128 && std::is_same_v<T_K, half2> && std::is_same_v<T_V, half2>) {
+        if (local_tile) {
+#pragma unroll
+            for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                const int jc = jc0 + (threadIdx.y / np)*cpw;
+                const int query = col_Q_0 + jc/ncols2;
+                if (query < int(ne01.z)) {
+                    const auto * map = bias.muse_tree_local_map +
+                        int64_t(bias.muse_tree_queries[query])*bias.muse_tree_local_keys;
+#pragma unroll
+                    for (int i = 0; i < nbatch_fa; i += np*warp_size) {
+                        const int key = k_VKQ_0 + i + (threadIdx.y % np)*warp_size + threadIdx.x;
+                        if (key < k_VKQ_max && map[key] != key) {
+                            const auto * kr = K_h2 + int64_t(map[key])*stride_K2;
+                            const auto * qr = Q_tmp + jc*(DKQ/2);
+                            float sum = 0.0f;
+#pragma unroll
+                            for (int d = 0; d < DKQ/2; ++d) {
+                                // Match the ordinary tile's increasing half2
+                                // accumulation order, including its rounding.
+                                ggml_cuda_mad(sum, kr[d], qr[d]);
+                            }
+                            KQ_acc[i/(np*warp_size)*cpw + jc0] = sum;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     // Apply logit softcap + mask, update KQ_max:
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
@@ -708,7 +745,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
 
 #pragma unroll
     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
-        flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_vec_dot>
+        flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse || DKQ == 128, false, T_V, T_vec_dot>
             (V_h2, KV_tmp, DV/2, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
         __syncthreads();
 
@@ -740,7 +777,24 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
 #pragma unroll
                 for (int jc_VKQ_0 = 0; jc_VKQ_0 < cpw; ++jc_VKQ_0) {
-                    VKQ_batch[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size] += V_k[i0/warp_size]*KQ_k[jc_VKQ_0];
+                    half2 value = V_k[i0/warp_size];
+#if __CUDA_ARCH__ == GGML_CUDA_CC_TURING
+                    if constexpr (DKQ == 128 && DV == 128 && std::is_same_v<T_K, half2> && std::is_same_v<T_V, half2>) {
+                        if (local_tile) {
+                            const int query = col_Q_0 + (jc_VKQ_0 + (threadIdx.y / np)*cpw)/ncols2;
+                            const int key = k_VKQ_0 + k0 + k1 + threadIdx.y % np;
+                            if (query < int(ne01.z) && key < k_VKQ_max) {
+                                const auto * map = bias.muse_tree_local_map +
+                                    int64_t(bias.muse_tree_queries[query])*bias.muse_tree_local_keys;
+                                if (map[key] != key) {
+                                    const auto * row = V_h2 + int64_t(map[key])*stride_V2;
+                                    value = row[threadIdx.x*2 + i0/warp_size];
+                                }
+                            }
+                        }
+                    }
+#endif
+                    VKQ_batch[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size] += value*KQ_k[jc_VKQ_0];
                 }
             }
         }
@@ -893,10 +947,20 @@ static __global__ void flash_attn_tile(
 
     const int sequence = blockIdx.z / (ne02/ncols2);
     const int head0 = blockIdx.z*ncols2 - sequence*ne02; // == blockIdx.z % (ne02/ncols2)
+    if (bias.muse_tree_queries && !bias.muse_tree_local_bounds) {
+        ggml_cuda_pdl_sync();
+        bool any = false;
+        for (int j = 0; j < ncols1 && col_Q_0 + j < int(ne01.z); ++j) {
+            any |= bias.muse_tree_queries[col_Q_0 + j] == sequence;
+        }
+        if (!any) {
+            return;
+        }
+    }
     // For sparse attention, ne11 is the capacity of each index list, not the KV cache length.
     const int64_t list = use_sparse ? int64_t(sequence % ne33)*gridDim.x + blockIdx.x : 0;
     const int32_t * rows = use_sparse ? KV_max + list*ne11 :
-        use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
+        (use_kv_rows || (bias.muse_tree_queries && !bias.muse_tree_local_bounds)) ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
     __builtin_assume(!use_kv_rows || rows != nullptr);
     const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, head0) : bias;
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.

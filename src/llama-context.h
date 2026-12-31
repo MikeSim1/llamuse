@@ -2,6 +2,8 @@
 
 #include "llama.h"
 #include "llama-ext.h"
+#include "muse-compact-access.h"
+#include "../ggml/src/muse-38kn-greedy.h"
 #include "llama-cparams.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
@@ -20,7 +22,9 @@ struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
 
+struct llama_file;
 class llama_io_read_i;
+namespace muse38kn_slot { struct context_cache; struct restore_options; }
 class llama_io_write_i;
 
 // "memory" as in abstract memory for the context
@@ -85,6 +89,9 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    bool has_muse_deferred_logits() const { return muse_deferred.tensor != nullptr; }
+    const muse_compact::row * muse_candidates_ith(int i,bool * shadow);
+    int32_t muse_greedy_ith(int i);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -170,6 +177,9 @@ struct llama_context {
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
 
+    bool muse38j_draft_second(const llama_batch_ext & batch, llama_pos anchor, llama_pos first,
+            float history_bias, float * lattice, size_t lattice_size, llama_pos pipeline_base = -1);
+
     // compat version
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
@@ -203,7 +213,8 @@ struct llama_context {
             const char * filepath,
            llama_token * tokens_out,
                 size_t   n_token_capacity,
-                size_t * n_token_count_out);
+                size_t * n_token_count_out,
+                const muse38kn_slot::restore_options * options = nullptr);
 
     size_t state_seq_save_file(
           llama_seq_id   seq_id,
@@ -362,6 +373,15 @@ private:
 
     size_t state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
     size_t state_seq_read_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
+#if defined(_WIN32)
+    bool can_validate_text_state(llama_seq_id seq_id) const;
+    void validate_text_state(llama_io_read_i & io, llama_seq_id seq_id) const;
+    size_t state_seq_load_shared_file(llama_file & file, llama_seq_id seq_id, const char * filepath,
+            llama_token * tokens_out, size_t token_capacity, size_t * token_count_out,
+            const muse38kn_slot::restore_options * options);
+    size_t state_seq_save_shared_file(llama_seq_id seq_id, const char * filepath,
+            const llama_token * tokens, size_t token_count);
+#endif
 
     //
     // members
@@ -380,9 +400,22 @@ private:
     llama_memory_ptr memory;
     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
     llama_moe_cache_ptr moe_cache;
+#if defined(_WIN32)
+    std::unique_ptr<muse38kn_slot::context_cache> muse_shared_snapshot;
+    bool muse_shared_snapshot_adapter_used = false;
+#endif
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+    muse_compact::state muse_rows;
+    muse38kn_burst::greedy_rows muse_greedy;
+    struct {
+        const ggml_tensor * tensor = nullptr;
+        ggml_backend_t backend = nullptr;
+        uint32_t rows = 0;
+        uint32_t copied = 0;
+    } muse_deferred;
+    void restore_muse_deferred_logits(int row);
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE

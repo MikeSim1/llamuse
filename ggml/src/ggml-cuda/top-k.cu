@@ -2,6 +2,7 @@
 #include "common-reduce.cuh"
 #include "argsort.cuh"
 #include "top-k.cuh"
+#include "muse-38j-pool.h"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -105,7 +106,26 @@ static __global__ void top_k_radix_init(top_k_radix_state * states, int nrows, i
     }
 }
 
-template<int BLOCK_SIZE, int RADIX_BITS>
+// Walk the same narrow greedy continuation used by the draft. Only positions
+// with a close conditional runner-up participate in the second vocabulary scan.
+static __global__ void muse38j_pool_radix_init(
+        top_k_radix_state * states, const float * narrow, int nrows, const int32_t * expand) {
+    using namespace muse38j_pool;
+    states[0] = {0, 0, 0, 0};
+    if (expand && !*expand) {
+        for (int row = 1; row < nrows; ++row) states[row] = {0, 0, 0, 0};
+        return;
+    }
+    int predecessor = 0;
+    for (int depth = 1; depth < nrows; ++depth) {
+        const float * logits = narrow + depth * narrow_values + narrow_width + predecessor * narrow_width;
+        const auto step = walk_narrow(logits);
+        states[depth] = {0, 0, step.uncertain ? wide_width : 0, 0};
+        predecessor = step.candidate;
+    }
+}
+
+template<int BLOCK_SIZE, int RADIX_BITS, bool masked>
 static __global__ void top_k_radix_histogram(
         const float * __restrict__ src,
         const top_k_radix_state * __restrict__ states,
@@ -117,6 +137,9 @@ static __global__ void top_k_radix_histogram(
     constexpr int NBINS = 1 << RADIX_BITS;
 
     const int row = blockIdx.x / blocks_per_row;
+    if (masked && states[row].rank == 0) {
+        return;
+    }
     const int row_block = blockIdx.x % blocks_per_row;
     const int tid = threadIdx.x;
     const float * row_src = src + (size_t) row * ncols;
@@ -141,7 +164,7 @@ static __global__ void top_k_radix_histogram(
     block_histograms[histogram_offset + tid] = histogram[tid];
 }
 
-template<int BLOCK_SIZE, int RADIX_BITS>
+template<int BLOCK_SIZE, int RADIX_BITS, bool masked>
 static __global__ void top_k_radix_select(
         const int * __restrict__ block_histograms,
         top_k_radix_state * __restrict__ states,
@@ -150,6 +173,9 @@ static __global__ void top_k_radix_select(
     constexpr int NBINS = 1 << RADIX_BITS;
 
     const int row = blockIdx.x;
+    if (masked && states[row].rank == 0) {
+        return;
+    }
     const int tid = threadIdx.x;
     __shared__ int histogram[NBINS];
 
@@ -173,7 +199,7 @@ static __global__ void top_k_radix_select(
     }
 }
 
-template<int BLOCK_SIZE, int RADIX_BITS>
+template<int BLOCK_SIZE, int RADIX_BITS, bool masked>
 static __global__ void top_k_radix_gather(
         const float * __restrict__ src,
         int * __restrict__ dst,
@@ -189,6 +215,9 @@ static __global__ void top_k_radix_gather(
     __shared__ int warp_ties[nwarps];
 
     const int row = blockIdx.x / blocks_per_row;
+    if (masked && states[row].rank == 0) {
+        return;
+    }
     const int row_block = blockIdx.x % blocks_per_row;
     const int lane = threadIdx.x % warp_size;
     const int warp = threadIdx.x / warp_size;
@@ -250,9 +279,63 @@ static __global__ void top_k_radix_gather(
     }
 }
 
+// Preserve the existing narrow ordering and rank the extra ids by score/id.
+static __global__ void muse38j_pool_pack(
+        const float * logits, const float * narrow, const int * top,
+        const top_k_radix_state * states, float * output, int ncols) {
+    using namespace muse38j_pool;
+    const int row = blockIdx.x;
+    const int j = threadIdx.x;
+    const bool scan = states[row].rank > 0;
+    const float * row_logits = logits + (size_t) row * ncols;
+    const float * row_narrow = narrow + row * narrow_values;
+    float * out = output + row * shortlist_values;
+    __shared__ int ids[wide_width];
+    __shared__ float scores[wide_width];
+    __shared__ bool extra[wide_width];
+    __shared__ int extra_count;
+
+    out[j] = j < narrow_width ? row_narrow[j] : -1.0f;
+    out[j + wide_width] = j < narrow_width ? row_logits[int(row_narrow[j])] : 0.0f;
+    if (j == 0) {
+        out[2 * wide_width] = 0.0f;
+        extra_count = 0;
+    }
+    if (!scan) {
+        return;
+    }
+
+    const int id = top[row * wide_width + j];
+    ids[j] = id;
+    scores[j] = row_logits[id];
+    bool distinct = isfinite(scores[j]);
+    for (int i = 0; i < narrow_width; ++i) {
+        distinct = distinct && id != int(row_narrow[i]);
+    }
+    extra[j] = distinct;
+    __syncthreads();
+    if (distinct) {
+        atomicAdd(&extra_count, 1);
+        int rank = narrow_width;
+        for (int i = 0; i < wide_width; ++i) {
+            rank += extra[i] && (scores[i] > scores[j] || (scores[i] == scores[j] && ids[i] < id));
+        }
+        if (rank < wide_width) {
+            out[rank] = float(id);
+            out[rank + wide_width] = scores[j];
+        }
+    }
+    __syncthreads();
+    if (j == 0) {
+        out[2 * wide_width] = extra_count >= wide_width - narrow_width ? 1.0f : 0.0f;
+    }
+}
+
+template<bool masked = false>
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
-        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream,
+        const float * narrow = nullptr, float * wide_output = nullptr, const int32_t * expand = nullptr) {
     constexpr int BLOCK_SIZE = 256;
     constexpr int RADIX_BITS = 8;
     constexpr int NBINS = 1 << RADIX_BITS;
@@ -271,20 +354,30 @@ static void top_k_radix_cuda(
     for (int64_t i = 0; i < nrows; i += chunk_nrows) {
         const int iter_nrows = std::min(chunk_nrows, nrows - i);
 
-        top_k_radix_init<<<(iter_nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, iter_nrows, k);
+        if constexpr (masked) {
+            GGML_ASSERT(i == 0 && iter_nrows == nrows);
+            muse38j_pool_radix_init<<<1, 1, 0, stream>>>(states, narrow, iter_nrows, expand);
+        } else {
+            top_k_radix_init<<<(iter_nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, iter_nrows, k);
+        }
 
         const dim3 row_grid(blocks_per_row * iter_nrows);
         for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
-            top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
+            top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS, masked>
                 <<<row_grid, BLOCK_SIZE, 0, stream>>>(
                     src, states, histograms, ncols, block_cols, blocks_per_row, shift);
-            top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
+            top_k_radix_select<BLOCK_SIZE, RADIX_BITS, masked>
                 <<<iter_nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
         }
 
-        top_k_radix_gather<BLOCK_SIZE, RADIX_BITS>
+        top_k_radix_gather<BLOCK_SIZE, RADIX_BITS, masked>
             <<<row_grid, BLOCK_SIZE, 0, stream>>>(
                 src, dst, histograms, states, ncols, block_cols, k, blocks_per_row);
+
+        if constexpr (masked) {
+            muse38j_pool_pack<<<iter_nrows, muse38j_pool::wide_width, 0, stream>>>(
+                    src, narrow, dst, states, wide_output, ncols);
+        }
 
         src += (size_t) ncols * iter_nrows;
         dst += (size_t) k     * iter_nrows;
@@ -375,4 +468,29 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #else                             // GGML_CUDA_USE_CUB
     top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
 #endif                            // CUB_TOP_K_AVAILABLE
+}
+
+bool ggml_cuda_muse38j_pool_top_k_supported(const ggml_tensor * op) {
+    const auto * logits = op->src[0];
+    const auto * narrow = op->src[1];
+    const auto * expand = op->src[2];
+    return logits && narrow && ggml_is_contiguous(logits) && ggml_is_contiguous(narrow) &&
+        (!expand || (expand->type == GGML_TYPE_I32 && ggml_nelements(expand) == 1 && ggml_is_contiguous(expand))) &&
+        logits->type == GGML_TYPE_F32 && narrow->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+        ggml_is_matrix(logits) && ggml_is_matrix(narrow) && ggml_is_matrix(op) &&
+        logits->ne[0] >= muse38j_pool::wide_width && logits->ne[0] <= (1 << 24) &&
+        (logits->ne[1] == 8 || logits->ne[1] == 16) && narrow->ne[1] == logits->ne[1] &&
+        op->ne[1] == logits->ne[1] && narrow->ne[0] == muse38j_pool::narrow_values &&
+        op->ne[0] == muse38j_pool::shortlist_values;
+}
+
+void ggml_cuda_muse38j_pool_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * op) {
+    GGML_ASSERT(ggml_cuda_muse38j_pool_top_k_supported(op));
+    const auto * logits = op->src[0];
+    const auto * narrow = op->src[1];
+    ggml_cuda_pool_alloc<int> ids(ctx.pool(), logits->ne[1] * muse38j_pool::wide_width);
+    top_k_radix_cuda<true>(ctx.pool(), (const float *) logits->data, ids.get(), logits->ne[0],
+            logits->ne[1], muse38j_pool::wide_width, ctx.stream(),
+            (const float *) narrow->data, (float *) op->data,
+            op->src[2] ? static_cast<const int32_t *>(op->src[2]->data) : nullptr);
 }

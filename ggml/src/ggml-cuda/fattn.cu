@@ -3,11 +3,15 @@
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
+#include "common.cuh"
+#include "muse-38kn-graph-policy.h" 
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include "../muse-38i-mask.h"
+#include "../muse-fastpp.h"
 
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
@@ -90,7 +94,8 @@ static __global__ void flash_attn_combine_results(
         const float  * VKQ_parts_ptr,
         const float2 * VKQ_meta_ptr,
         float * dst_ptr,
-        const int parallel_blocks) {
+        const int parallel_blocks,
+        const int32_t * query_groups) {
     ggml_cuda_pdl_lc();
     const float  * GGML_CUDA_RESTRICT VKQ_parts = VKQ_parts_ptr;
     const float2 * GGML_CUDA_RESTRICT VKQ_meta  = VKQ_meta_ptr;
@@ -107,6 +112,9 @@ static __global__ void flash_attn_combine_results(
     const int col      = blockIdx.x;
     const int head     = blockIdx.y;
     const int sequence = blockIdx.z;
+    if (query_groups && query_groups[col] != sequence) {
+        return;
+    }
 
     const int j_dst_unrolled = (sequence*ne01 + col)*ne02 + head;
 
@@ -163,12 +171,12 @@ static __global__ void flash_attn_combine_results(
 }
 
 template <int DV>
-void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks) {
-    ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, params, parts, meta, dst, parallel_blocks);
+void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks, const int32_t * query_groups) {
+    ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, params, parts, meta, dst, parallel_blocks, query_groups);
 }
 
 #define DECL_FATTN_COMBINE(DV) \
-    template void launch_fattn_combine_results<DV>(const ggml_cuda_kernel_launch_params &, const float *, const float2 *, float *, int)
+    template void launch_fattn_combine_results<DV>(const ggml_cuda_kernel_launch_params &, const float *, const float2 *, float *, int, const int32_t *)
 
 DECL_FATTN_COMBINE(40);
 DECL_FATTN_COMBINE(64);
@@ -549,7 +557,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
     // a mask with a head dimension is not shared by the Q heads of a K/V head, an indexed bias is read per Q head (grouping it is slower on RDNA3)
-    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0 &&
+    bool use_gqa_opt = ((mask && mask->ne[2] == 1) || ggml_cuda_fattn_muse_tree_has_visibility(dst) || ggml_cuda_muse_38j_has_tree_mask(dst)) && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0 &&
         !(ggml_flash_attn_ext_bias_is_indexed(dst) && GGML_CUDA_CC_IS_RDNA3(cc));
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
@@ -928,6 +936,8 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
+static bool muse_kv_direct_eligible(int device, const ggml_tensor * op);
+
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
@@ -973,6 +983,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     const int cc = ggml_cuda_info().devices[device].cc;
+
+    if (ggml_cuda_fattn_is_muse_tree(dst)) {
+        if (!ggml_cuda_fattn_muse_tree_layout(dst)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        if (cc == GGML_CUDA_CC_TURING && !ggml_cuda_fattn_muse_tree_has_visibility(dst)) {
+            return BEST_FATTN_KERNEL_TILE;
+        }
+        return cc == GGML_CUDA_CC_AMPERE_GA10X ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+    }
 
     switch (K->ne[0]) {
         case  40:
@@ -1089,6 +1109,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // On RDNA4 and RDNA3 the tile kernel is used for q4_0 and q8_0 K/V with GQA and few Q columns, its configs were tuned on RDNA4.
     if ((GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3(cc)) && ggml_cuda_flash_attn_ext_tile_shall_use_quant(cc, dst)) {
         return BEST_FATTN_KERNEL_TILE;
+    }
+
+    // Single-row continuations must honor the same optional sparse budget.
+    static const bool lc_single = std::getenv("MUSE_IQ2_1M") && std::getenv("MUSE_LC_SPARSE");
+    if (lc_single && Q->ne[1] == 1 && muse_kv_direct_eligible(device, dst)) {
+        return BEST_FATTN_KERNEL_MMA_F16;
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
@@ -1208,6 +1234,305 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return tile_kernel;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "muse-recent.cuh"
+#endif
+#include "muse-cache-direct.cuh"
+bool ggml_cuda_muse_38i_has_compact_mask(const ggml_tensor * dst) {
+    return dst && dst->op == GGML_OP_FLASH_ATTN_EXT && (dst->op_params[10] & muse38i::compact_mask_flag);
+}
+
+bool ggml_cuda_muse_38j_has_tree_mask(const ggml_tensor * dst) {
+    return dst && dst->op == GGML_OP_FLASH_ATTN_EXT && dst->op_params[10] == muse38j::tree_mask_flag;
+}
+
+bool ggml_cuda_muse_38j_mask_supported(int device) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return device >= 0 && device < ggml_cuda_info().device_count && muse38j::tree_mask_enabled() &&
+           muse_kv_direct_mode() == 10 && ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_AMPERE_GA10X &&
+           ggml_cuda_highest_compiled_arch(GGML_CUDA_CC_AMPERE_GA10X) == GGML_CUDA_CC_AMPERE_GA10X &&
+           ggml_cuda_info().devices[device].nsm % 2 == 0;
+#else
+    GGML_UNUSED(device);
+    return false;
+#endif
+}
+
+bool ggml_cuda_muse_38i_prefill_supported(int device) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return device >= 0 && device < ggml_cuda_info().device_count && muse38i::compact_mask_enabled() &&
+           muse_gsq_fastpp() && muse_kv_direct_mode() == 10 &&
+           ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_AMPERE_GA10X &&
+           ggml_cuda_highest_compiled_arch(GGML_CUDA_CC_AMPERE_GA10X) == GGML_CUDA_CC_AMPERE_GA10X &&
+           ggml_cuda_info().devices[device].nsm % 2 == 0;
+#else
+    GGML_UNUSED(device);
+    return false;
+#endif
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool muse_38j_tree_mask_shape(int device, const ggml_tensor * dst) {
+    if (!ggml_cuda_muse_38j_mask_supported(device)) return false;
+    const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * desc = dst->src[9];
+    if (!q || !k || !v || !desc || dst->src[3] || dst->src[4] || dst->src[5] || dst->src[6] ||
+            dst->src[7] || dst->src[8] || dst->op_params[9] || (q->ne[1] != 8 && q->ne[1] != 16) ||
+            desc->type != GGML_TYPE_I32 || !ggml_is_contiguous(desc) || ggml_n_dims(desc) != 1 ||
+            desc->ne[0] != muse38j::tree_mask_words(int(q->ne[1])) || ggml_get_op_params_f32(dst, 1) != 0.0f) {
+        return false;
+    }
+    if (!muse_kv_direct_eligible(device, dst)) return false;
+    for (const auto * kv : {k, v}) {
+        if (kv->nb[2] != ggml_row_size(kv->type, 128) || kv->nb[1] != 2*kv->nb[2]) return false;
+    }
+    return q->nb[0] == sizeof(float) &&
+            (uintptr_t(q->data) | q->view_offs | q->nb[1] | q->nb[2] | q->nb[3]) % alignof(float2) == 0;
+}
+
+static bool muse_38i_prefill_shape(int device, const ggml_tensor * dst) {
+    static_assert(GGML_MAX_SRC > 9 && GGML_MAX_OP_PARAMS >= 11*sizeof(int32_t));
+    if (!ggml_cuda_muse_38i_prefill_supported(device)) return false;
+    const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * limits = dst->src[9];
+    if (!q || !k || !v || !limits || dst->src[3] || dst->src[4] || dst->src[5] ||
+            dst->src[6] || dst->src[7] || dst->src[8] || dst->op_params[9] ||
+            dst->op_params[10] != muse38i::compact_mask_flag ||
+            ggml_get_op_params_f32(dst, 1) != 0.0f ||
+            q->type != GGML_TYPE_F32 || q->ne[0] != 128 || q->ne[1] != 256 || q->ne[2] != 32 || q->ne[3] != 1 ||
+            limits->type != GGML_TYPE_I32 || limits->ne[0] != q->ne[1] ||
+            ggml_n_dims(limits) != 1 || !ggml_is_contiguous(limits) ||
+            dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
+            dst->ne[0] != 128 || dst->ne[1] != 32 || dst->ne[2] != q->ne[1] || dst->ne[3] != 1 ||
+            k->ne[1] <= 262144 || k->ne[1] > muse38i::max_context || k->ne[1] % FATTN_KQ_STRIDE ||
+            k->ne[1] != v->ne[1] || k->type != v->type ||
+            (k->type != GGML_TYPE_Q4_0 && k->type != GGML_TYPE_Q8_0)) return false;
+    for (const auto * kv : {k, v}) {
+        if (kv->ne[0] != 128 || kv->ne[2] != 2 || kv->ne[3] != 1 ||
+                kv->nb[2] != ggml_row_size(kv->type, 128) || kv->nb[1] != kv->nb[2]*2) return false;
+        for (const auto stride : kv->nb) {
+            if (stride % ggml_type_size(kv->type)) return false;
+        }
+    }
+    return q->nb[0] == sizeof(float) && (q->nb[1] | q->nb[2] | q->nb[3]) % 16 == 0;
+}
+#endif
+
+#include "muse-lc.cuh"
+#include "muse-hybrid.cuh"
+#include "dense-portable.cuh"
+
+void dense_attention_phase(uint64_t request, int64_t remaining, int64_t generated, int32_t batch) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    using namespace dense_attention;
+    if (settings().adaptive) {
+        if (capture_refresh()) abandon_refresh();
+        refresh_trial = 0;
+        refresh_anchor = refresh_frontier = 0;
+        refresh_started_us = 0;
+        refresh_work = {};
+        sync_refresh_revision();
+    }
+    current = controller.next(settings(), request, remaining, generated, batch);
+    if (current.refresh) muse_lc_select_refresh();
+    if (settings().trace && (current.refresh || current.observe || current.sparse())) {
+        GGML_LOG_INFO("Dense attention phase request=%llu remaining=%lld generated=%lld batch=%d observe=%d refresh=%d rows=%d\n",
+                (unsigned long long)request, (long long)remaining, (long long)generated, batch,
+                int(current.observe), int(current.refresh), current.rows);
+    }
+#endif
+}
+
+void dense_attention_verify(int event, int32_t committed_rows) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    using namespace dense_attention;
+    if (!settings().adaptive || !current.decode()) return;
+    if (event == 0 || event == 1) {
+        const bool trusted = event == 1 && committed_rows > 0 && committed_rows <= maximum_rows && current.batch <= 64;
+        if (controller.begin_verify(current, trusted)) {
+            muse_lc_select_refresh();
+            ++refresh_stats.forced;
+        }
+        refresh_anchor = trusted ? committed_rows : 0;
+        refresh_frontier = 0;
+        refresh_trial = trusted && settings().interval ? ++refresh_serial : 0;
+        if (refresh_trial && settings().cost_aware && !controller.wide) {
+            refresh_started_us = ggml_time_us();
+        }
+        return;
+    }
+    if (event != 2 && event != 3) return;
+    const bool success = event == 2;
+    if (capture_refresh()) {
+        if (!success || !refresh_frontier) abandon_refresh();
+        if (success) finish_refresh();
+    }
+    if (success && current.deferred && current.sparse() && refresh_frontier &&
+            (!settings().cost_aware || refresh_work.admits(false))) {
+        ++refresh_stats.deferred;
+        if (validate_refresh()) {
+            GGML_ASSERT(controller.evidence_stable && controller.verified_rounds == 8 && !controller.wide);
+            GGML_LOG_INFO("Muse 38j refresh deferred request=%llu generated=%lld evidence=%lld reused=%llu\n",
+                    (unsigned long long)current.request, (long long)current.generated, (long long)controller.evidence_at,
+                    (unsigned long long)refresh_stats.reused);
+        }
+    }
+    if (refresh_started_us && refresh_work.admits(current.refresh)) {
+        const bool proven = refresh_frontier > 0 &&
+                refresh_revision.load(std::memory_order_relaxed) == seen_refresh_revision;
+        const int64_t elapsed_us = ggml_time_us() - refresh_started_us;
+        controller.observe_cost(settings(), current, success, proven, elapsed_us, refresh_work);
+        if (proven && success && (settings().trace || muse38kn::validate())) {
+            const auto period = controller.costs.interval(current.batch, settings().interval);
+            GGML_LOG_INFO("Muse 38k-next refresh cost request=%llu generated=%lld batch=%d full=%d targeted=%d "
+                    "layers=%d elapsed_us=%lld period=%lld\n",
+                    (unsigned long long)current.request, (long long)current.generated, current.batch,
+                    int(current.refresh), int(current.targeted), refresh_work.long_ops, (long long)elapsed_us,
+                    (long long)period);
+        }
+    }
+    controller.finish_verify(success);
+    refresh_started_us = 0;
+    refresh_work = {};
+    refresh_trial = 0;
+    refresh_anchor = refresh_frontier = 0;
+#else
+    GGML_UNUSED_VARS(event, committed_rows);
+#endif
+}
+
+void dense_attention_physical(int32_t logical_end, int32_t physical_end, int32_t width) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    using namespace dense_attention;
+    if (!refresh_trial) return;
+    refresh_frontier = verified_refresh_frontier(refresh_anchor, current.batch, logical_end, physical_end, width, maximum_rows);
+#else
+    GGML_UNUSED_VARS(logical_end, physical_end, width);
+#endif
+}
+
+// Override just this verifier call after phase setup, before graph dispatch.
+// Both mapped and resident global attention consult the same thread-local
+// step. Leave the normal refresh clock and question evidence intact.
+bool dense_attention_refresh(uint64_t request, int64_t generated, bool full, const int32_t * offsets, int count) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    auto & step = dense_attention::current;
+    if (step.sparse() && step.request == request && step.generated == generated) {
+        if (!full) {
+            auto & focus = step.focus;
+            const int previous_count = focus.count;
+            for (int i = 0; i < count && focus.count < 12; ++i) {
+                if (offsets[i] < 0 || offsets[i] >= dense_attention::maximum_rows) continue;
+                const int p = offsets[i] / dense_attention::page_rows;
+                if (std::find(focus.pages, focus.pages + focus.count, p) == focus.pages + focus.count) {
+                    focus.pages[focus.count++] = p;
+                }
+            }
+            if (focus.count != previous_count && muse38kn::enabled(23)) muse_lc_select_refresh();
+            return false;
+        }
+        muse_lc_select_refresh();
+        step.rows = 0;
+        step.refresh = true;
+        if (dense_attention::settings().cost_aware) {
+            step.deferred = false;
+            step.targeted = true;
+        }
+        return true;
+    }
+#endif
+    return false;
+}
+
+void dense_attention_release(const void * start, size_t size) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (dense_attention::enabled()) dense_attention::release(start, size);
+#endif
+}
+
+void muse_lc_invalidate(const void * base, int first, int count, const void * primary_key) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (dense_attention::enabled() && primary_key) dense_attention::invalidate(base, first, count);
+    muse_lc_recent_dirty(base, first, count);
+    muse_lc_pages::invalidate(base, first, count);
+    muse_38g_mixed::dirty(base, first, count);
+    static const bool sparse = std::getenv("MUSE_LC_SPARSE") != nullptr;
+    if (sparse && primary_key) muse_lc_select_dirty(base, first, count, primary_key);
+#endif
+}
+
+int muse_38g_hidraft_evidence(const void * base, int32_t * rows, int capacity) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return muse_lc_pages::evidence(base, rows, capacity);
+#else
+    GGML_UNUSED(base);
+    GGML_UNUSED(rows);
+    GGML_UNUSED(capacity);
+    return 0;
+#endif
+}
+
+void muse_38g_hidraft_set_request(uint64_t request) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    muse_lc_pages::expected_request = request;
+#else
+    GGML_UNUSED(request);
+#endif
+}
+
+void muse_38g_kv_external_write(const ggml_tensor * tensor, size_t offset, size_t size) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    muse_lc_pages::external_write(tensor, offset, size);
+#else
+    GGML_UNUSED(tensor);
+    GGML_UNUSED(offset);
+    GGML_UNUSED(size);
+#endif
+}
+
+void muse_lc_set_terms(const void * base, const int32_t * pages, int count) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    muse_select::set_terms(base, pages, count);
+#endif
+}
+
+void muse_lc_borrow_prefix(const void * base, const void * local, size_t rows, size_t pitch) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    muse_lc_resident::borrow(base, local, rows, pitch);
+#endif
+}
+
+void muse_lc_return_prefix(const void * base, size_t size) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // The prefix transfer has synchronized all consumers. Drop only derived
+    // data so the next long request can reassign that budget.
+    muse_lc_pages::release(base, size, true);
+    muse_lc_recent_free(base, size, true);
+#else
+    GGML_UNUSED(base);
+    GGML_UNUSED(size);
+#endif
+}
+
+void muse_lc_release(const void * start, size_t size) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    dense_attention_release(start, size);
+    muse_lc_pages::release(start, size);
+    muse_38g_mixed::release(start, size);
+    muse_lc_recent_free(start, size);
+    muse_lc_select_free(start, size);
+#endif
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static muse38kn_scratch::request muse_attention_workspace(int device, const ggml_tensor * dst) {
+    const auto * k = dst->src[1];
+    const bool causal = ggml_cuda_muse_38i_has_compact_mask(dst);
+    const bool eligible = muse38kn::enabled(9) && muse_kv_direct_mode() == 10 &&
+        ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_AMPERE_GA10X &&
+        k->ne[1] > 65536 && k->ne[1] <= 1048576;
+    return muse38kn_scratch::plan(muse_lc::extra(dst), causal ? size_t(k->ne[1]) : 0, eligible);
+}
+#endif
+
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -1217,6 +1542,17 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_muse_38j_has_tree_mask(dst)) {
+        GGML_ASSERT(muse_38j_tree_mask_shape(device, dst));
+        return ggml_nbytes(dst) + muse_attention_workspace(device, dst).tensor_tail;
+    }
+    if (ggml_cuda_muse_38i_has_compact_mask(dst)) {
+        GGML_ASSERT(muse_38i_prefill_shape(device, dst));
+        return ggml_nbytes(dst) + muse_attention_workspace(device, dst).tensor_tail;
+    }
+#endif
 
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
 
@@ -1241,14 +1577,110 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             break;
     }
 
+    if (kernel==BEST_FATTN_KERNEL_MMA_F16 && muse_kv_direct_eligible(device,dst)) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        return ggml_nbytes(dst) + muse_attention_workspace(device, dst).tensor_tail;
+#else
+        return ggml_nbytes(dst)+muse_kv_extra(dst);
+#endif
+    }
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
         ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, need_f16_K, need_f16_V);
 
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+bool ggml_cuda_muse_38kn_resident_attention(int device, int rows, const ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    const auto * v = dst->src[2];
+    if (!q || !k || !v || q->ne[1] != rows || q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
+            k->ne[1] != v->ne[1] || k->ne[1] <= 0 ||
+            k->ne[1] > std::min(dense_attention::settings().threshold, muse38kn_graph::max_kv_rows) ||
+            k->type != v->type || (k->type != GGML_TYPE_Q4_0 && k->type != GGML_TYPE_Q8_0) ||
+            muse_kv_is_mapped(k) || muse_kv_is_mapped(v) || ggml_cuda_fattn_muse_hybrid(dst) ||
+            ggml_cuda_muse_38j_has_tree_mask(dst) || ggml_cuda_muse_38i_has_compact_mask(dst) ||
+            muse_kv_direct_eligible(device, dst)) {
+        return false;
+    }
+    // The resident branches have device-only inputs. Visibility or dense
+    // masks can change between launches without changing any kernel arguments.
+    return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+#else
+    GGML_UNUSED_VARS(device, rows, dst);
+    return false;
+#endif
+}
+
+void ggml_cuda_muse_attention_refresh_check() {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (dense_attention::current.sparse() && dense_attention::settings().adaptive) {
+        using namespace dense_attention;
+        const bool revised = sync_refresh_revision();
+        const bool unproven = current.deferred && !refresh_frontier;
+        if (unproven && !revised) controller.forget_evidence();
+        if ((revised || unproven) && controller.force_periodic(current)) {
+            muse_lc_select_refresh();
+            ++refresh_stats.forced;
+        }
+    }
+#endif
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    ggml_cuda_muse_attention_refresh_check();
+    if (dense_attention::refresh_trial && dense_attention::settings().cost_aware &&
+            dst->src[1]->ne[1] > dense_attention::settings().threshold) {
+        ++dense_attention::refresh_work.long_ops;
+    }
+    if (ggml_cuda_muse_38j_has_tree_mask(dst)) {
+        GGML_ASSERT(muse_38j_tree_mask_shape(ctx.device, dst) && dst->src[9]->data);
+        const muse38kn_scratch::operation workspace(ctx, dst, muse_attention_workspace(ctx.device, dst));
+        if (muse_lc_recent_rows() && muse_kv_is_mapped(dst->src[1]) && muse_kv_is_mapped(dst->src[2])) {
+            muse_lc_recent_prepare(dst->src[1], ctx.stream());
+            muse_lc_recent_prepare(dst->src[2], ctx.stream());
+        }
+        if (muse_lc::compact(ctx, dst, dst)) return;
+
+        if (muse38j::validate_tree_mask()) {
+            static thread_local bool reported[2] = {};
+            const int width = int(dst->src[0]->ne[1]);
+            if (!reported[width == 16]) {
+                GGML_LOG_INFO("Muse 38j compact verification dense mask nq=%d nkv=%d\n", width, int(dst->src[1]->ne[1]));
+                reported[width == 16] = true;
+            }
+        }
+        muse_kv_direct(ctx, dst);
+        return;
+    }
+    if (ggml_cuda_muse_38i_has_compact_mask(dst)) {
+        GGML_ASSERT(muse_38i_prefill_shape(ctx.device, dst));
+        GGML_ASSERT(dst->src[9]->data);
+        const muse38kn_scratch::operation workspace(ctx, dst, muse_attention_workspace(ctx.device, dst));
+        if (muse_lc_recent_rows() && muse_kv_is_mapped(dst->src[1]) && muse_kv_is_mapped(dst->src[2])) {
+            muse_lc_recent_prepare(dst->src[1], ctx.stream());
+            muse_lc_recent_prepare(dst->src[2], ctx.stream());
+        }
+        if (!muse_lc::compact(ctx, dst, dst)) muse_lc::causal_fallback(ctx, dst);
+        return;
+    }
+
+    const auto & phase = dense_attention::current;
+    if (phase.request && (phase.sparse() || phase.observe || dense_attention::capture_refresh()) &&
+            dst->src[1]->ne[1] > dense_attention::settings().threshold &&
+            !muse_kv_is_mapped(dst->src[1]) && dense_portable::eligible(dst)) {
+        const auto e = dense_attention::inspect(ctx, dst);
+        const int sinks = std::min(4096, phase.rows/1024*256);
+        const int recent = std::min(8192, phase.rows/512*256);
+        if (e.mass && dense_portable::compact(ctx, dst, e.mass, e.pages, phase.rows, sinks, recent)) {
+            dense_attention::record_sparse_execution(dst->src[1]->ne[1], phase.rows);
+            return;
+        }
+    }
+#endif
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
@@ -1259,11 +1691,62 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
+            if (muse_kv_direct_eligible(ctx.device,dst)) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                const muse38kn_scratch::operation workspace(ctx, dst, muse_attention_workspace(ctx.device, dst));
+                if (muse_lc_recent_rows() && muse_kv_is_mapped(dst->src[1])) {
+                    muse_lc_recent_prepare(dst->src[1], ctx.stream());
+                    muse_lc_recent_prepare(dst->src[2], ctx.stream());
+                }
+                const auto execute = [&] {
+                    if (!muse_hybrid(ctx, dst) && !muse_lc::compact(ctx, dst, dst)) muse_kv_direct(ctx, dst);
+                };
+                if (muse_lc::validation()) {
+                    const int nq = int(dst->src[0]->ne[1]);
+                    const int bucket = nq > 8 ? 0 : nq == 8 ? 1 : 2;
+                    static thread_local bool tested[3] = {};
+                    if (!tested[bucket]) {
+                        const auto bytes = ggml_nbytes(dst);
+                        std::vector<float> ref(bytes/sizeof(float)), result(ref.size());
+                        muse_lc_reference = true;
+                        if (!muse_lc::compact(ctx, dst, dst)) muse_kv_direct(ctx, dst);
+                        CUDA_CHECK(cudaMemcpyAsync(ref.data(), dst->data, bytes, cudaMemcpyDeviceToHost, ctx.stream()));
+                        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+                        muse_lc_reference = false;
+                        execute();
+                        CUDA_CHECK(cudaMemcpyAsync(result.data(), dst->data, bytes, cudaMemcpyDeviceToHost, ctx.stream()));
+                        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+                        double sum = 0, norm = 0, peak = 0;
+                        for (size_t i = 0; i < ref.size(); ++i) {
+                            const double d = double(ref[i]) - result[i];
+                            GGML_ASSERT(std::isfinite(d));
+                            sum += d*d;
+                            norm += double(ref[i])*ref[i];
+                            peak = std::max(peak, std::abs(d));
+                        }
+                        const double rel = std::sqrt(sum/std::max(norm, 1e-30));
+                        GGML_LOG_INFO("Muse LC verified attention nq=%d nkv=%lld relative_L2=%.8g peak=%.8g\n",
+                            nq, (long long)dst->src[1]->ne[1], rel, peak);
+                        GGML_ASSERT(rel < 0.05);
+                        tested[bucket] = true;
+                        break;
+                    }
+                }
+                execute();
+#else
+                muse_kv_direct(ctx,dst);
+#endif
+                break;
+            }
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
     }
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_muse_38j_has_tree_mask(dst)) return muse_38j_tree_mask_shape(device, dst);
+    if (ggml_cuda_muse_38i_has_compact_mask(dst)) return muse_38i_prefill_shape(device, dst);
+#endif
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
 }

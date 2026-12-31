@@ -1,4 +1,11 @@
+#include "muse-unique-max.h"
+#include "../ggml/src/muse-38kn.h"
+#include "muse-38kn-sampling.h"
+#include "muse-38g-recovery.h"
+#include "../src/muse-compact-access.h"
+#include "ggml-cpu.h"
 #include "sampling.h"
+#include "../src/llama-ext.h"
 
 #include "common.h"
 #include "fit.h"
@@ -109,6 +116,9 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+static bool muse_plain_sampler(const common_sampler * smpl, bool greedy);
+static bool muse_topk_row(common_sampler * smpl, const llama_vocab * vocab, const float * logits);
+static bool muse_small_k(common_sampler *,llama_context *,const llama_vocab *,int,llama_token *);
 struct common_sampler {
     common_params_sampling params;
 
@@ -135,7 +145,7 @@ struct common_sampler {
     }
 
     // top_k > 0: the first sampler that changes the candidates is a top-k with this k, so the logits it drops can be left out
-    void set_logits(struct llama_context * ctx, int idx, int32_t top_k) {
+    void set_logits(struct llama_context * ctx, int idx, int32_t top_k = 0, bool full_vocab = false) {
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -158,9 +168,15 @@ struct common_sampler {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
         } else {
+            if (!full_vocab && muse_small_k(this,ctx,vocab,idx,nullptr)) return;
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
-            if (!common_sampler_top_k_logits(logits, n_vocab, top_k, cur)) {
+            static const bool compact = std::getenv("MUSE_CPU_TOPK") != nullptr;
+            if (!full_vocab && compact && !llama_get_sampled_candidates_count_ith(ctx, idx) &&
+                    llama_get_sampled_token_ith(ctx, idx)==LLAMA_TOKEN_NULL && muse_topk_row(this,vocab,logits)) {
+                return;
+            }
+            if (full_vocab || !common_sampler_top_k_logits(logits, n_vocab, top_k, cur)) {
                 cur.resize(n_vocab);
                 for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
                     cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
@@ -177,6 +193,300 @@ struct common_sampler {
 
     mutable int64_t t_total_us = 0;
 };
+
+static bool muse_plain_sampler(const common_sampler * smpl, bool greedy) {
+    const auto & p = smpl->params;
+    if (smpl->grmr || p.backend_sampling || p.n_probs != 0 || p.mirostat != 0 ||
+            (greedy ? p.temp!=0.0f : !(p.temp>0.0f)) || p.dynatemp_range != 0.0f || p.ignore_eos || !p.logit_bias.empty() ||
+            p.samplers.empty() || p.samplers.back() != COMMON_SAMPLER_TYPE_TEMPERATURE) {
+        return false;
+    }
+    bool top_k_seen = false;
+    bool temperature_seen = false;
+    for (const auto stage : p.samplers) {
+        switch (stage) {
+            case COMMON_SAMPLER_TYPE_TOP_K:
+                if (p.top_k < 1 || p.top_k > 128) { return false; }
+                top_k_seen = true;
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_P:
+                if (!(p.top_p > 0.0f && p.top_p <= 1.0f) || !top_k_seen) { return false; }
+                break;
+            case COMMON_SAMPLER_TYPE_MIN_P:
+                if (!(p.min_p >= 0.0f && p.min_p <= 1.0f) || !top_k_seen) { return false; }
+                break;
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                if (temperature_seen) { return false; }
+                temperature_seen = true;
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                if (!(p.top_n_sigma <= 0.0f)) { return false; }
+                break;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                if (p.typ_p != 1.0f) { return false; }
+                break;
+            case COMMON_SAMPLER_TYPE_XTC:
+                if (p.xtc_probability != 0.0f) { return false; }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (p.dry_multiplier != 0.0f) { return false; }
+                break;
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f) { return false; }
+                break;
+            default:
+                return false;
+        }
+    }
+    return top_k_seen && temperature_seen;
+}
+
+bool muse38kn_sampling::configure(common_sampler * sampler, const llama_vocab * vocab, plan & request) {
+    if (!sampler || !vocab || sampler->grmr ||
+            !common_reasoning_budget_allows_greedy_rows(sampler->rbudget, request.width - 1)) return false;
+    const auto & p = sampler->params;
+    if (p.backend_sampling || p.n_probs || p.mirostat || p.dynatemp_range != 0.0f ||
+            p.ignore_eos || !p.logit_bias.empty() || !std::isfinite(p.temp) ||
+            p.temp < 0.001f || p.temp > 100.0f || p.min_keep < 0 || p.min_keep > max_k) return false;
+
+    bool top_k = false;
+    bool have_temp = false;
+    bool have_top_p = false;
+    bool have_min_p = false;
+    bool have_penalties = false;
+    auto & config = request.sampler;
+    config.min_keep = p.min_keep;
+    auto push = [&](stage value) {
+        if (!top_k) return false;
+        config.stages[config.num_stages++] = value;
+        return true;
+    };
+    for (const auto sampler_type : p.samplers) {
+        switch (sampler_type) {
+            case COMMON_SAMPLER_TYPE_TOP_K:
+                if (top_k || p.top_k < 1 || p.top_k > max_k) return false;
+                top_k = true;
+                config.top_k = p.top_k;
+                break;
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                if (have_temp || !push(stage::temperature)) return false;
+                have_temp = true;
+                config.temperature = p.temp;
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_P:
+                if (have_top_p || !(p.top_p > 0.0f && p.top_p <= 1.0f)) return false;
+                have_top_p = true;
+                if (p.top_p < 1.0f && !push(stage::top_p)) return false;
+                config.top_p = p.top_p;
+                break;
+            case COMMON_SAMPLER_TYPE_MIN_P:
+                if (have_min_p || !(p.min_p >= 0.0f && p.min_p <= 1.0f)) return false;
+                have_min_p = true;
+                if (p.min_p > 0.0f) {
+                    if (!push(stage::min_p)) return false;
+                    config.min_logit_delta = std::log(p.min_p);
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (p.penalty_last_n > 0 && (p.penalty_repeat != 1.0f ||
+                        p.penalty_freq != 0.0f || p.penalty_present != 0.0f)) {
+                    if (top_k || have_penalties || p.penalty_last_n > max_penalties) return false;
+                    have_penalties = true;
+                    config.repeat = p.penalty_repeat;
+                    config.frequency = p.penalty_freq;
+                    config.presence = p.penalty_present;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (p.dry_multiplier != 0.0f) return false;
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                if (!(p.top_n_sigma <= 0.0f)) return false;
+                break;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                if (p.typ_p != 1.0f) return false;
+                break;
+            case COMMON_SAMPLER_TYPE_XTC:
+                if (p.xtc_probability != 0.0f) return false;
+                break;
+            default:
+                return false;
+        }
+    }
+    if (!top_k || !have_temp || !llama_muse_dist_uniform(sampler->chain, false, request.uniform)) return false;
+
+    request.vocab = llama_vocab_n_tokens(vocab);
+    int32_t n_suppress = 0;
+    const auto * suppressed = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+    if (n_suppress < 0 || n_suppress > max_suppressed) return false;
+    if (n_suppress) {
+        std::copy_n(suppressed, n_suppress, request.suppressed);
+        std::sort(request.suppressed, request.suppressed + n_suppress);
+        request.num_suppressed = int(std::unique(request.suppressed, request.suppressed + n_suppress) - request.suppressed);
+    }
+
+    if (have_penalties) {
+        llama_token history[max_penalties];
+        int window = 0;
+        const int length = llama_muse_penalty_history(sampler->chain, history, max_penalties, window);
+        if (!build_penalty_counts(request, history, length, window)) return false;
+    }
+
+    return valid_plan(request);
+}
+
+void muse38kn_sampling::advance(common_sampler * sampler, int count) {
+    for (int i = 0; i < count; ++i) {
+        double uniform = 0.0;
+        GGML_ASSERT(llama_muse_dist_uniform(sampler->chain, true, uniform));
+    }
+}
+
+bool common_sampler_muse_can_recover(const common_sampler * smpl) {
+    if (!smpl || smpl->grmr) return false;
+    const auto & p = smpl->params;
+    // Penalties remain in the ordinary CPU chain. Avoid forced, constrained or
+    // externally sampled paths and any API promising unmodified probabilities.
+    return !p.backend_sampling && !p.n_probs && !p.ignore_eos && p.logit_bias.empty() &&
+            p.mirostat == 0 && std::isfinite(p.temp) && p.temp >= 0.f &&
+            (!smpl->rbudget || common_reasoning_budget_get_state(smpl->rbudget) != REASONING_BUDGET_FORCING);
+}
+
+bool common_sampler_muse_plain(const common_sampler * smpl) {
+    return muse_plain_sampler(smpl, false);
+}
+
+bool common_sampler_muse_verify_greedy(const common_sampler * smpl) {
+    return muse_plain_sampler(smpl, true);
+}
+
+bool common_sampler_muse_verify_device_commit(const common_sampler * smpl, int max_internal_accepts) {
+    return smpl && muse_plain_sampler(smpl, true) &&
+            common_reasoning_budget_allows_greedy_rows(smpl->rbudget, max_internal_accepts);
+}
+
+bool common_sampler_muse_reasoning(const common_sampler * smpl) {
+    if (!smpl || !smpl->rbudget) return false;
+    const auto state = common_reasoning_budget_get_state(smpl->rbudget);
+    return state == REASONING_BUDGET_COUNTING || state == REASONING_BUDGET_WAITING_UTF8 ||
+            state == REASONING_BUDGET_FORCING;
+}
+
+// Lower bound for the k-th score when k <= 64. 64 disjoint buckets
+// each contain a score at least as large as the smallest bucket maximum.
+// The second pass keeps all ties and the real top-k stage still gets
+// identical scores and order. Restrict the scan to the plain CPU sampler.
+#if defined(_MSC_VER) && defined(_M_X64)
+static bool muse_candidates(const float * x,int n,int k,std::vector<llama_token_data> & out) {
+    if (n < 256 || n%64 || k<1 || k>64) return false;
+    __m256 hi[8];
+    for (int j=0;j<8;j++) hi[j]=_mm256_set1_ps(-std::numeric_limits<float>::infinity());
+    const __m256 cap=_mm256_set1_ps(std::numeric_limits<float>::max());
+    const __m256 sign=_mm256_set1_ps(-0.0f);
+    __m256 invalid=_mm256_setzero_ps();
+    for (int i=0;i<n;i+=64) {
+        for (int j=0;j<8;j++) {
+            const auto z=_mm256_loadu_ps(x+i+8*j);
+            const auto mag=_mm256_andnot_ps(sign,z);
+            invalid=_mm256_or_ps(invalid,_mm256_cmp_ps(mag,cap,_CMP_NLE_UQ));
+            hi[j]=_mm256_max_ps(hi[j],z);
+        }
+    }
+    if (_mm256_movemask_ps(invalid)) return false;
+    __m256 low=hi[0];
+    for (int i=1;i<8;i++)low=_mm256_min_ps(low,hi[i]);
+    alignas(32) float limits[8];
+    _mm256_store_ps(limits,low);
+    const __m256 cut=_mm256_set1_ps(*std::min_element(limits,limits+8));
+    out.clear();
+    for (int i=0;i<n;i+=8) {
+        unsigned hits=_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(x+i),cut,_CMP_GE_OQ));
+        while (hits) {
+            unsigned long lane;
+            _BitScanForward(&lane,hits);
+            const int index=i+(int)lane;
+            out.push_back({index,x[index],0.0f});
+            hits &= hits-1;
+        }
+        if (out.size()>4096) return false;
+    }
+    if ((int)out.size()<k) return false;
+    const int m=std::min(k+1,(int)out.size());
+    std::partial_sort(out.begin(),out.begin()+m,out.end(),[](const auto &lhs,const auto &rhs){ return lhs.logit>rhs.logit; });
+    for (int i=1;i<m;i++)if (out[i].logit==out[i-1].logit) return false;
+    out.resize(k);
+    return true;
+}
+#endif
+static bool muse_small_k(common_sampler * smpl,llama_context * ctx,const llama_vocab * vocab,int idx,llama_token * greedy) {
+    static const bool enabled=std::getenv("MUSE_COMPACT_OUTPUT")!=nullptr;
+    if (!enabled || !muse_plain_sampler(smpl,greedy!=nullptr) ||
+        (smpl->rbudget && common_reasoning_budget_get_state(smpl->rbudget)==REASONING_BUDGET_FORCING)) return false;
+    const int k=greedy ? 1 : smpl->params.top_k;
+    if (k<1 || k>muse_compact::buckets || llama_vocab_n_tokens(vocab)!=muse_compact::n_vocab) return false;
+    bool shadow=false;
+    auto * row=llama_muse_candidates(ctx,idx,&shadow);
+    if (!row || row->count<k || row->count>muse_compact::capacity) return false;
+    int32_t n=0;
+    const auto * suppressed=llama_vocab_get_suppress_tokens(vocab,&n);
+    // cur_p may still point at the previous distribution. Validate privately
+    // before publishing a replacement, including on a tied or suppressed row.
+    muse_compact::item out[muse_compact::capacity];
+    for (int j=0;j<row->count;++j) {
+        const auto & c=row->data[j];
+        if (c.id<0 || c.id>=muse_compact::n_vocab || !std::isfinite(c.logit)) return false;
+        out[j]=c;
+    }
+    const auto better=[](const auto & a,const auto & b) {return a.logit>b.logit;};
+    const int m=std::min(k+1,(int)row->count);
+    std::partial_sort(out,out+m,out+row->count,better);
+    for (int j=1;j<m;++j) if(out[j-1].logit==out[j].logit) return false;
+    for(int j=0;j<n;++j) {
+        if(suppressed[j]<0 || suppressed[j]>=muse_compact::n_vocab) return false;
+        for(int a=0;a<k;++a) if(out[a].id==suppressed[j]) return false;
+    }
+    if (shadow) {
+        auto * raw=llama_get_logits_ith(ctx,idx);
+        GGML_ASSERT(raw);
+        int count=0;
+        for(int j=0;j<muse_compact::n_vocab;++j) {
+            GGML_ASSERT(std::isfinite(raw[j]));
+            if(raw[j]>=out[k-1].logit) ++count;
+        }
+        GGML_ASSERT(count==k);
+        for(int a=0;a<k;++a) GGML_ASSERT(raw[out[a].id]==out[a].logit);
+        std::fprintf(stderr,"Muse compact checked k=%d candidates=%d\n",k,row->count);
+    }
+    if (greedy) {
+        *greedy=out[0].id;
+    } else {
+        smpl->cur.resize(k);
+        for(int a=0;a<k;++a) smpl->cur[a]={out[a].id,out[a].logit,0.0f};
+        smpl->cur_p={smpl->cur.data(),smpl->cur.size(),-1,true};
+    }
+    return true;
+}
+
+static bool muse_topk_row(common_sampler * smpl,const llama_vocab * vocab,const float * logits) {
+#if defined(_MSC_VER) && defined(_M_X64)
+    if (!ggml_cpu_has_avx2() || !muse_plain_sampler(smpl,false) ||
+            (smpl->rbudget && common_reasoning_budget_get_state(smpl->rbudget)==REASONING_BUDGET_FORCING)) {
+        return false;
+    }
+    const int n=llama_vocab_n_tokens(vocab),k=smpl->params.top_k;
+    if (!muse_candidates(logits,n,k,smpl->cur)) return false;
+    int32_t count=0;
+    const auto * suppressed=llama_vocab_get_suppress_tokens(vocab,&count);
+    for(int j=0;j<count;j++) {
+        if (suppressed[j]<0 || suppressed[j]>=n || logits[suppressed[j]]>=smpl->cur.back().logit) return false;
+    }
+    smpl->cur_p={smpl->cur.data(),smpl->cur.size(),-1,true};
+    return true;
+#else
+    (void) smpl; (void) vocab; (void) logits;
+    return false;
+#endif
+}
 
 std::string common_params_sampling::print() const {
     char result[1024];
@@ -637,6 +947,10 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
 }
 
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+    return common_sampler_sample_recover(gsmpl, ctx, idx, grammar_first, LLAMA_TOKEN_NULL);
+}
+
+llama_token common_sampler_sample_recover(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first, llama_token blocked) {
     llama_synchronize(ctx);
 
     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
@@ -653,7 +967,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     const bool use_top_k = common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING &&
                            !(grammar_first && grammar_should_apply(gsmpl));
 
-    gsmpl->set_logits(ctx, idx, use_top_k ? gsmpl->k_first : 0);
+    gsmpl->set_logits(ctx, idx, (blocked < 0 && use_top_k) ? gsmpl->k_first : 0, blocked >= 0);
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
@@ -679,6 +993,13 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // apply reasoning budget first
     llama_sampler_apply(rbudget, &cur_p);
+    if (blocked >= 0 && common_sampler_muse_can_recover(gsmpl) && muse38g::skip_cycle(cur_p, blocked)) {
+        static const bool reported = [] {
+            LOG_INF("%s\n", "Muse 38g one-step repetition recovery active");
+            return true;
+        }();
+        (void) reported;
+    }
 
     if (grammar_first && grammar_should_apply(gsmpl)) {
         llama_sampler_apply(grmr, &cur_p);
@@ -725,7 +1046,84 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return id;
 }
 
-std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
+
+// The compatible stages retain a unique, finite maximum. If its identity is
+// ambiguous, or the reasoning budget is forcing a token, run the normal chain.
+static bool muse_verify_token_allowed(const llama_vocab * vocab, llama_token id) {
+    if (id < 0 || id >= llama_vocab_n_tokens(vocab)) return false;
+    int32_t n_suppress = 0;
+    const auto * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+    for (int32_t i = 0; i < n_suppress; ++i) {
+        if (suppress[i] == id) return false;
+    }
+    return true;
+}
+
+extern "C" LLAMA_API int32_t muse_38kn_greedy_ith(llama_context *, int);
+
+static llama_token muse_verify_greedy_row(common_sampler * smpl, llama_context * ctx, int idx,
+                                          llama_token proposed = LLAMA_TOKEN_NULL) {
+    const auto tm = smpl->tm();
+    if (smpl->rbudget && common_reasoning_budget_get_state(smpl->rbudget) == REASONING_BUDGET_FORCING) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const auto * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    // get_sampled_candidates_ith returns the full-vocabulary ID array even
+    // without backend sampling. Only explicit backend results need a fallback.
+    if (llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL ||
+            llama_get_sampled_candidates_count_ith(ctx, idx) != 0 ||
+            llama_get_sampled_logits_ith(ctx, idx) || llama_get_sampled_probs_ith(ctx, idx)) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+    int id = proposed;
+    const int winner = proposed == LLAMA_TOKEN_NULL && muse38kn::enabled(36) ?
+            muse_38kn_greedy_ith(ctx, idx) : LLAMA_TOKEN_NULL;
+    if (winner != LLAMA_TOKEN_NULL && !muse38kn::validate() && muse_verify_token_allowed(vocab, winner)) {
+        return winner;
+    }
+    if (proposed == LLAMA_TOKEN_NULL && !muse_small_k(smpl,ctx,vocab,idx,&id)) {
+        const auto * logits = llama_get_logits_ith(ctx, idx);
+        if (!logits) return LLAMA_TOKEN_NULL;
+#if defined(_MSC_VER) && defined(_M_X64)
+        if (ggml_cpu_has_avx2()) {
+            id = muse_logits::unique_max_avx2(logits, n_vocab);
+        } else
+#endif
+        {
+            id = muse_logits::unique_max_scalar(logits, n_vocab);
+        }
+    }
+    if (winner != LLAMA_TOKEN_NULL && muse38kn::validate()) {
+        GGML_ASSERT(winner == id && "Muse 38k-next device winner differs from restored logits");
+    }
+    return muse_verify_token_allowed(vocab,id) ? id : LLAMA_TOKEN_NULL;
+}
+bool common_sampler_muse_can_accept_gpu(common_sampler * smpl, llama_context * ctx, int row, llama_token id) {
+    return id >= 0 && muse_verify_greedy_row(smpl,ctx,row,id)==id;
+}
+bool common_sampler_muse_accept_gpu_commit(common_sampler * smpl, llama_context * ctx, llama_token id) {
+    // The deferred path proves that no backend sampler is active. Read only
+    // host sampler state here so the accepted path needs no extra device waits.
+    if (!llama_muse_deferred_logits(ctx) ||
+            (smpl->rbudget && common_reasoning_budget_get_state(smpl->rbudget) == REASONING_BUDGET_FORCING) ||
+            !muse_verify_token_allowed(llama_model_get_vocab(llama_get_model(ctx)),id)) {
+        return false;
+    }
+    common_sampler_accept(smpl,id,true);
+    return true;
+}
+
+static std::vector<llama_token> sample_and_accept_n_impl(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first, bool greedy) {
+    const auto verify = [&](int idx) {
+        if (greedy) {
+            const llama_token token = muse_verify_greedy_row(gsmpl, ctx, idx);
+            if (token != LLAMA_TOKEN_NULL) {
+                return token;
+            }
+        }
+        return common_sampler_sample(gsmpl, ctx, idx, grammar_first);
+    };
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
     std::vector<llama_token> result;
@@ -735,7 +1133,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
     size_t i = 0;
     for (; i < draft.size(); i++) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        const llama_token id = verify(idxs[i]);
 
         common_sampler_accept(gsmpl, id, true);
 
@@ -749,7 +1147,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     }
 
     if (i == draft.size()) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        const llama_token id = verify(idxs[i]);
 
         common_sampler_accept(gsmpl, id, true);
 
@@ -757,6 +1155,15 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     }
 
     return result;
+}
+
+std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
+    return sample_and_accept_n_impl(gsmpl, ctx, idxs, draft, grammar_first, false);
+}
+
+std::vector<llama_token> common_sampler_sample_and_accept_n_greedy(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft) {
+    static const bool enabled = std::getenv("MUSE_GREEDY_VERIFY") != nullptr;
+    return sample_and_accept_n_impl(gsmpl, ctx, idxs, draft, false, enabled && muse_plain_sampler(gsmpl,true));
 }
 
 static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
@@ -774,6 +1181,9 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first) {
     GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
     GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
+    if (gsmpl->grmr) {
+        return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
+    }
 
     std::vector<llama_token> result;
     result.reserve(idxs.size());

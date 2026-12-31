@@ -8,6 +8,8 @@
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
+#include "vecdotq.cuh"
+#include "../muse-38j-mask.h" 
 
 #include <cstdint>
 
@@ -31,6 +33,40 @@ static __device__ __forceinline__ float fattn_limit_KQ_sum(const float KQ_max, c
     return KQ_sum > FATTN_KQ_SUM_LIMIT ? KQ_max + 0.69314718f : KQ_max;
 }
 
+// Optional per-launch staging for long mapped K/V. A pass processes the
+// same subrange of each stream-K partition. Ordinary attention is one pass.
+struct ggml_fattn_kv_pass {
+    char * state = nullptr;
+    int index = 0;
+    int count = 1;
+    int parts = 0;
+    int rows = 0;
+    int buffers = 1;
+    int buffer = 0;
+};
+
+struct ggml_fattn_kv_pipeline {
+    cudaStream_t copy = nullptr;
+    cudaEvent_t ready = nullptr;
+    cudaEvent_t consumed = nullptr;
+};
+template<class T> struct ggml_fattn_kv_passes {
+    static constexpr bool enabled = false;
+};
+
+struct fattn_muse_mask {
+    const uint32_t * visibility = nullptr;
+    const int32_t * tree = nullptr;
+    int row_offset = 0;
+
+    __device__ explicit operator bool() const { return visibility || tree; }
+
+    __device__ bool visible(int width, int row, int query) const {
+        if (tree) return muse38j::tree_mask_bits(tree, width, row_offset + row, query) == 0;
+        return (visibility[row] & (uint32_t(1) << query)) != 0;
+    }
+};
+
 struct fattn_bias_indexed {
     const float   * bias;
     const int32_t * bias_idxs;
@@ -38,6 +74,14 @@ struct fattn_bias_indexed {
     int64_t n_keys;
     int64_t query_stride;
     uint3   gqa_ratio; // fastdiv values, the mma kernel wraps the padded Q heads of a K/V head with them
+    const int32_t * muse_tree_queries = nullptr;
+    const int32_t * muse_tree_local_bounds = nullptr;
+    const int32_t * muse_tree_local_map = nullptr;
+    int muse_tree_local_keys = 0;
+    const int32_t * muse_tree_prefix_bounds = nullptr;
+    int muse_tree_prefix_identity = -1;
+    ggml_fattn_kv_pass pass = {};
+    fattn_muse_mask muse_mask = {};
 
     __device__ fattn_bias_indexed for_head(int64_t first_query, int head) const {
         return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride, gqa_ratio};
@@ -51,6 +95,63 @@ struct fattn_bias_indexed {
         return add_bin(mask, query, bias_idxs[query*n_keys + key]);
     }
 };
+
+// Private metadata on a suffix attention op constructed by the CUDA dispatcher.
+static inline bool ggml_cuda_fattn_muse_hybrid(const ggml_tensor * op) {
+    return ggml_get_op_params_i32(op, 14) == 0x4d484b56;
+}
+
+// Fixed-capacity maps over the ordinary padded KV geometry. The CPU side
+// validates group IDs and keeps every map a permutation of physical slots.
+static inline bool ggml_cuda_fattn_is_muse_tree(const ggml_tensor * op) {
+    return ggml_get_op_params_i32(op, 9) == 0x4d545245;
+}
+
+// Private view used only inside the split-KV-head dispatcher. The outer
+// operation still has 32 query heads and two KV heads.
+static inline bool ggml_cuda_fattn_muse_head_view(const ggml_tensor * op) {
+    return ggml_get_op_params_i32(op,11)==0x4d484456 && op->src[0]->ne[2]==16 &&
+        op->src[1]->ne[2]==1 && op->src[2]->ne[2]==1;
+}
+
+static inline bool ggml_cuda_fattn_muse_tree_has_visibility(const ggml_tensor * op) {
+    return ggml_cuda_fattn_is_muse_tree(op) && (ggml_get_op_params_i32(op, 10) & 4);
+}
+
+static inline bool ggml_cuda_fattn_muse_tree_layout(const ggml_tensor * op) {
+    const auto * q = op->src[0];
+    const auto * k = op->src[1];
+    const auto * v = op->src[2];
+    const auto * mask = op->src[3];
+    const auto * map = op->src[5];
+    const auto * queries = op->src[8];
+    const bool compact = ggml_cuda_fattn_muse_tree_has_visibility(op);
+    const auto * visibility = compact ? op->src[9] : nullptr;
+    if (!q || !k || !v || (!mask && !visibility) || (!map != !queries) || op->src[4] || op->src[6] || op->src[7]) {
+        return false;
+    }
+    const int64_t n = q->ne[1];
+    const int64_t g = n/2;
+    const bool view=ggml_cuda_fattn_muse_head_view(op);
+    const bool valid_mask = compact ?
+        (!mask && visibility && visibility->type == GGML_TYPE_I32 && visibility->ne[0] == k->ne[1] + 2 &&
+         ggml_n_dims(visibility) == 1 && ggml_is_contiguous(visibility) && !ggml_cuda_fattn_muse_hybrid(op)) :
+        (mask && mask->type == GGML_TYPE_F16 && mask->ne[0] == k->ne[1] && mask->ne[1] == n &&
+         mask->ne[2] == 1 && mask->ne[3] == 1 &&
+         (ggml_is_contiguous(mask) || (ggml_cuda_fattn_muse_hybrid(op) &&
+             mask->nb[0] == sizeof(half) && mask->nb[1] >= size_t(mask->ne[0])*sizeof(half))));
+    const bool groups_valid = map ?
+        ((n == 8 || n == 16) && map->type == GGML_TYPE_I32 && map->ne[0] == k->ne[1] && map->ne[1] == g &&
+         map->ne[2] == 1 && map->ne[3] == 1 && ggml_is_contiguous(map) &&
+         queries->type == GGML_TYPE_I32 && ggml_nelements(queries) == n && ggml_is_contiguous(queries)) :
+        (compact && (n == 8 || n == 16 || n == 24 || n == 32));
+    return valid_mask && groups_valid && q->type == GGML_TYPE_F32 && q->ne[0] == 128 &&
+        q->ne[2] == (view ? 16 : 32) && q->ne[3] == 1 &&
+        k->ne[0] == 128 && v->ne[0] == 128 && k->ne[2] == (view ? 1 : 2) && v->ne[2] == k->ne[2] &&
+        k->ne[3] == 1 && v->ne[3] == 1 && k->type == v->type &&
+        (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0 || (view && k->type == GGML_TYPE_F16)) &&
+        k->ne[1] > 0 && k->ne[1] <= 1048576 && k->ne[1] % FATTN_KQ_STRIDE == 0 && k->ne[1] == v->ne[1];
+}
 
 // ggml-cpu returns zero for the 0/0 of a fully masked query.
 static __device__ __forceinline__ float fattn_normalize(float value, float rowsum) {
@@ -565,16 +666,20 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
         const int ne01, const int ne02,
         const int ne12, const int nblocks_stream_k,
         const int gqa_ratio,
-        const int blocks_per_tile,
+        const int blocks_per_tile, const int tiles_per_group, const int32_t * query_groups,
         const uint3 fd_iter_j_z_ne12,
         const uint3 fd_iter_j_z,
-        const uint3 fd_iter_j) {
+        const uint3 fd_iter_j, const int32_t * prefix_bounds,
+        int identity_plane, int iter_k, int kv_rows_per_tile, float2 * hybrid_meta) {
     constexpr int ncols = ncols1*ncols2;
     ggml_cuda_pdl_lc();
     float        * GGML_CUDA_RESTRICT dst       = dst_ptr;
     const float2 * GGML_CUDA_RESTRICT dst_fixup = dst_fixup_ptr;
 
-    const int tile_idx = blockIdx.x; // One block per output tile.
+    const int group = blockIdx.x / tiles_per_group;
+    const int tile_idx = blockIdx.x % tiles_per_group;
+    dst += int64_t(group)*ne01*ne02*D;
+    dst_fixup += int64_t(group)*nblocks_stream_k*ncols*(2 + D/2);
     const int j        = blockIdx.y;
     const int c        = blockIdx.z;
     const int jc       = j*ncols2 + c;
@@ -584,7 +689,8 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
     const int b_first = tile_idx * blocks_per_tile;
     const int b_last  = b_first + blocks_per_tile - 1;
 
-    const float * dst_fixup_data = ((const float *) dst_fixup) + nblocks_stream_k*(2*2*ncols);
+    const int64_t plane_output_stride = int64_t(ne01)*ne02*D;
+    const int64_t plane_meta_stride = int64_t(nblocks_stream_k)*ncols*(2 + D/2);
 
     // z_KV == K/V head index, zt_gqa = Q head start index per K/V head, jt = token position start index
     const uint2 dm0 = fast_div_modulo(tile_idx, fd_iter_j_z_ne12);
@@ -602,24 +708,43 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
         return;
     }
 
+    if (query_groups && query_groups[jt*ncols1 + j] != group) {
+        return;
+    }
+
     dst += sequence*ne02*ne01*D + jt*ne02*(ncols1*D) + zt_Q*D + (j*ne02 + c)*D + tid;
 
     ggml_cuda_pdl_sync();
+    // Pick the identity plane for fragments whose keys are unaffected.
+    const auto source_offset = [&](int bidx) {
+        if (!prefix_bounds) {
+            return 0;
+        }
+        const int part = bidx - b_first;
+        const int first_key = ((part*iter_k) / blocks_per_tile)*kv_rows_per_tile;
+        const int end_key = (((part + 1)*iter_k) / blocks_per_tile)*kv_rows_per_tile;
+        return end_key <= prefix_bounds[0] || first_key >= prefix_bounds[1] ?
+            identity_plane - group : 0;
+    };
+    const int last_offset = source_offset(b_last);
+    const auto * last_meta = dst_fixup + int64_t(last_offset)*plane_meta_stride;
     // Load the partial result that needs a fixup
-    float dst_val = *dst;
+    float dst_val = dst[int64_t(last_offset)*plane_output_stride];
     float max_val;
     float rowsum;
     {
-        const float2 tmp = dst_fixup[b_last*ncols + jc];
+        const float2 tmp = last_meta[b_last*ncols + jc];
         max_val = tmp.x;
         rowsum  = tmp.y;
     }
 
     // Combine with all previous blocks in this tile.
     for (int bidx = b_last - 1; bidx >= b_first; --bidx) {
-        const float dst_add = dst_fixup_data[bidx*ncols*D + jc*D + tid];
+        const auto * meta = dst_fixup + int64_t(source_offset(bidx))*plane_meta_stride;
+        const float * data = reinterpret_cast<const float *>(meta) + nblocks_stream_k*(2*2*ncols);
+        const float dst_add = data[bidx*ncols*D + jc*D + tid];
 
-        const float2 tmp = dst_fixup[(nblocks_stream_k + bidx)*ncols + jc];
+        const float2 tmp = meta[(nblocks_stream_k + bidx)*ncols + jc];
 
         const float max_val_new = fmaxf(max_val, tmp.x);
 
@@ -637,6 +762,10 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
 
     // Write back final result:
     *dst = fattn_normalize(dst_val, rowsum);
+    if (hybrid_meta && tid == 0) {
+        hybrid_meta[(int64_t(sequence)*ne01 + jt*ncols1 + j)*ne02 + zt_Q+c] =
+            make_float2(max_val, rowsum);
+    }
 }
 
 // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
@@ -648,25 +777,28 @@ static __global__ void flash_attn_stream_k_fixup_general(
         const float2 * dst_fixup_ptr,
         const int ne01, const int ne02,
         const int gqa_ratio,
-        const int total_work,
+        const int total_work, const int blocks_per_group, const int32_t * query_groups,
         const uint3 fd_iter_k_j_z_ne12,
         const uint3 fd_iter_k_j_z,
         const uint3 fd_iter_k_j,
-        const uint3 fd_iter_k) {
+        const uint3 fd_iter_k, float2 * hybrid_meta) {
     float        * GGML_CUDA_RESTRICT dst       = dst_ptr;
     const float2 * GGML_CUDA_RESTRICT dst_fixup = dst_fixup_ptr;
     constexpr int ncols = ncols1*ncols2;
 
-    const int bidx0 = blockIdx.x;
+    const int group = blockIdx.x / blocks_per_group;
+    const int bidx0 = blockIdx.x % blocks_per_group;
+    dst += int64_t(group)*ne01*ne02*D;
+    dst_fixup += int64_t(group)*blocks_per_group*ncols*(2 + D/2);
     const int j     = blockIdx.y;
     const int c     = blockIdx.z;
     const int jc    = j*ncols2 + c;
     const int tid   = threadIdx.x;
 
-    const float * dst_fixup_data = ((const float *) dst_fixup) + gridDim.x*(2*2*ncols);
+    const float * dst_fixup_data = ((const float *) dst_fixup) + blocks_per_group*(2*2*ncols);
 
-    const int kbc0      = int64_t(bidx0 + 0)*total_work / gridDim.x;
-    const int kbc0_stop = int64_t(bidx0 + 1)*total_work / gridDim.x;
+    const int kbc0      = int64_t(bidx0 + 0)*total_work / blocks_per_group;
+    const int kbc0_stop = int64_t(bidx0 + 1)*total_work / blocks_per_group;
 
     const bool did_not_have_any_data   = kbc0 == kbc0_stop;
     const bool wrote_beginning_of_tile = fastmodulo(kbc0, fd_iter_k) == 0;
@@ -692,6 +824,10 @@ static __global__ void flash_attn_stream_k_fixup_general(
         return;
     }
 
+    if (query_groups && query_groups[jt*ncols1 + j] != group) {
+        return;
+    }
+
     dst += sequence*ne02*ne01*D + jt*ne02*(ncols1*D) + zt_Q*D + (j*ne02 + c)*D + tid;
 
     // Load the partial result that needs a fixup:
@@ -713,7 +849,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
     int bidx = bidx0 - 1;
     int kbc_stop = kbc0;
     while(true) {
-        const int kbc = int64_t(bidx)*total_work / gridDim.x;
+        const int kbc = int64_t(bidx)*total_work / blocks_per_group;
         if (kbc == kbc_stop) { // Did not have any data.
             bidx--;
             kbc_stop = kbc;
@@ -722,7 +858,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
 
         const float dst_add = dst_fixup_data[bidx*ncols*D + jc*D + tid];
 
-        const float2 tmp = dst_fixup[(gridDim.x + bidx)*ncols + jc];
+        const float2 tmp = dst_fixup[(blocks_per_group + bidx)*ncols + jc];
 
         // Scale the current and new value accumulators depending on the max. values.
         const float max_val_new = fmaxf(max_val, tmp.x);
@@ -748,13 +884,33 @@ static __global__ void flash_attn_stream_k_fixup_general(
 
     // Write back final result:
     *dst = fattn_normalize(dst_val, rowsum);
+    if (hybrid_meta && tid == 0) {
+        hybrid_meta[(int64_t(sequence)*ne01 + jt*ncols1 + j)*ne02 + zt_Q+c] =
+            make_float2(max_val, rowsum);
+    }
 }
 
 template <int ncols1>
 void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33);
 
 template <int DV>
-void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks);
+void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks, const int32_t * query_groups = nullptr);
+
+// Pick each query's result after its original-order reduction completed.
+static __global__ void muse_tree_pick_attention(
+        float4 * dst, const float4 * grouped, const int32_t * query_groups,
+        int floats4_per_query, int groups) {
+    ggml_cuda_pdl_sync();
+    const int q = blockIdx.y;
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= floats4_per_query) {
+        return;
+    }
+    const int group = query_groups[q];
+    const int slot = q*floats4_per_query + i;
+    dst[slot] = group >= 0 && group < groups ?
+        grouped[group*gridDim.y*floats4_per_query + slot] : make_float4(0, 0, 0, 0);
+}
 
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
@@ -774,10 +930,30 @@ void launch_fattn(
     const ggml_tensor * mask    = dst->src[3];
     const ggml_tensor * sinks   = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
+    const bool muse_tree = ggml_cuda_fattn_is_muse_tree(dst);
+    const auto * bounds = muse_tree ? dst->src[9] : nullptr;
+    const bool compact_tree = dst->op_params[10] == muse38j::tree_mask_flag;
+    const auto * tree = compact_tree ? dst->src[9] : nullptr;
+    const bool visibility = ggml_cuda_fattn_muse_tree_has_visibility(dst);
+    GGML_ASSERT(!bounds || (bounds->type == GGML_TYPE_I32 &&
+        ggml_nelements(bounds) == (visibility ? K->ne[1] + 2 : 2) && ggml_is_contiguous(bounds)));
+    const bool tile_local = kv_rows && bounds && (ggml_get_op_params_i32(dst, 10) & 1) && !stream_k &&
+        ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_TURING;
+    const bool grouped_grid = muse_tree && kv_rows && !tile_local;
+    const int groups = grouped_grid ? kv_rows->ne[1] : 1;
+    const auto * query_groups = muse_tree && dst->src[8] ? static_cast<const int32_t *>(dst->src[8]->data) : nullptr;
+    GGML_ASSERT(!muse_tree || ggml_cuda_fattn_muse_tree_layout(dst));
+
 
     const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
     const ggml_tensor * bias      = bias_indexed ? dst->src[6] : nullptr;
     const ggml_tensor * bias_idxs = bias_indexed ? dst->src[7] : nullptr;
+
+    float2 * hybrid_meta = nullptr;
+    if (ggml_cuda_fattn_muse_hybrid(dst)) {
+        static_assert(sizeof(hybrid_meta) <= 2*sizeof(dst->op_params[0]));
+        memcpy(&hybrid_meta, dst->op_params+12, sizeof(hybrid_meta));
+    }
 
     // with kv_rows the kernel iterates over the mask columns and reads K/V rows through kv_rows
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : K->ne[1];
@@ -798,7 +974,9 @@ void launch_fattn(
     cudaStream_t main_stream = ctx.stream();
     const int id  = ggml_cuda_get_device();
     const int cc  = ggml_cuda_info().devices[id].cc;
-    const int nsm = ggml_cuda_info().devices[id].nsm;
+    // Keep the same number of stream-K partitions per output tile when
+    // running one of the two independent KV heads at a time.
+    const int nsm = ggml_cuda_info().devices[id].nsm / (ggml_cuda_fattn_muse_head_view(dst) ? 2 : 1);
 
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
         ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
@@ -806,6 +984,7 @@ void launch_fattn(
     ggml_cuda_pool_alloc<int>    KV_max(pool);
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
+    ggml_cuda_pool_alloc<float>  dst_grouped(pool);
 
     const char * K_data = (const char *) K->data;
     size_t nb11 = K->nb[1];
@@ -844,7 +1023,7 @@ void launch_fattn(
         half * K_f16 = (half *) f16_extra.K;
         if (ggml_is_contiguously_allocated(K)) {
             // the row lists index one K/V stream: with several streams (separate slots) convert all of it
-            const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
+            const to_fp16_rows_cuda_t to_fp16_rows = !muse_tree && rows && (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
                 ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
             if (to_fp16_rows) {
                 to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, main_stream);
@@ -884,7 +1063,7 @@ void launch_fattn(
             GGML_ASSERT(f16_extra.V != 0);
             half * V_f16 = (half *) f16_extra.V;
             if (ggml_is_contiguously_allocated(V)) {
-                const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
+                const to_fp16_rows_cuda_t to_fp16_rows = !muse_tree && rows && (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
                     ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
                 if (to_fp16_rows) {
                     to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, main_stream);
@@ -930,7 +1109,7 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+    const bool scan_mask = !muse_tree && !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -964,6 +1143,8 @@ void launch_fattn(
     const int64_t n_kv = use_sparse ? n_kv_max : n_kv_cols;
     const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
 
+    bool prefix_share = false;
+    int planes = groups;
     dim3 blocks_num;
     if (stream_k) {
         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
@@ -1008,8 +1189,22 @@ void launch_fattn(
             blocks_num.x = nblocks_stream_k;
         }
 
+        if (hybrid_meta && int(blocks_num.x) <= ntiles_dst) {
+            // Every output must undergo a fixup to export its partial sum.
+            // Preserve the native reduction geometry when it already splits
+            // every tile, including nonuniform stream-K partitions.
+            blocks_num.x = 2*ntiles_dst;
+        }
+
+        // Independent pieces with a uniform partition are required. Leave
+        // the ordinary local grid width and reduction geometry unchanged.
+        prefix_share = grouped_grid && bounds && (ggml_get_op_params_i32(dst, 10) & 2) &&
+            cc == GGML_CUDA_CC_AMPERE_GA10X && int(blocks_num.x) >= 3*ntiles_dst &&
+            int(blocks_num.x) % ntiles_dst == 0;
+        planes += int(prefix_share);
+
         if (ntiles_dst % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
-            dst_tmp_meta.alloc((size_t(blocks_num.x) * ncols * (2 + DV/2)));
+            dst_tmp_meta.alloc(size_t(planes)*blocks_num.x*ncols*(2 + DV/2));
         }
     } else {
         // parallel_blocks must not be larger than what the tensor size allows:
@@ -1042,9 +1237,16 @@ void launch_fattn(
         blocks_num.z = ntiles_z_gqa*K->ne[2]*Q->ne[3];
 
         if (parallel_blocks > 1) {
-            dst_tmp.alloc(parallel_blocks*ggml_nelements(KQV));
-            dst_tmp_meta.alloc(parallel_blocks*ggml_nrows(KQV));
+            dst_tmp.alloc(size_t(groups)*parallel_blocks*ggml_nelements(KQV));
+            dst_tmp_meta.alloc(size_t(groups)*parallel_blocks*ggml_nrows(KQV));
         }
+    }
+
+    float * output = static_cast<float *>(KQV->data);
+    if (grouped_grid) {
+        blocks_num.z *= planes;
+        dst_grouped.alloc(size_t(planes)*ggml_nelements(KQV));
+        output = dst_grouped.ptr;
     }
 
     float scale         = 1.0f;
@@ -1071,6 +1273,44 @@ void launch_fattn(
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
+    using staging = ggml_fattn_kv_passes<T_K_stride>;
+    ggml_fattn_kv_pass pass;
+    ggml_fattn_kv_pipeline pipeline;
+    if constexpr (staging::enabled) {
+        if (stream_k && !scan_mask && !use_sparse &&
+            (!kv_rows || (prefix_share && blocks_num.x % ntiles_dst == 0))) {
+            pass = staging::plan(dst, blocks_num.x, ntiles_dst, nbatch_fa, nwarps*warp_size, main_stream);
+        }
+        staging::note(dst, pass, blocks_num.x, ntiles_dst, stream_k, kv_rows != nullptr, prefix_share);
+        if (pass.buffers == 2) {
+            pipeline = staging::pipeline(ctx);
+            // The copy stream cannot read K/V before their writes on the compute stream.
+            CUDA_CHECK(cudaEventRecord(pipeline.consumed, main_stream));
+            CUDA_CHECK(cudaStreamWaitEvent(pipeline.copy, pipeline.consumed, 0));
+            staging::copy(dst, pass, nbatch_fa, pipeline.copy);
+            CUDA_CHECK(cudaEventRecord(pipeline.ready, pipeline.copy));
+        }
+    }
+    for (; pass.index < pass.count; ++pass.index) {
+    if constexpr (staging::enabled) {
+        if (pipeline.copy) {
+            pass.buffer = pass.index % 2;
+            CUDA_CHECK(cudaStreamWaitEvent(main_stream, pipeline.ready, 0));
+            if (pass.index + 1 < pass.count) {
+                auto next = pass;
+                ++next.index;
+                next.buffer = next.index % 2;
+                if (pass.index > 0) {
+                    // The next buffer still belongs to the preceding compute pass.
+                    CUDA_CHECK(cudaStreamWaitEvent(pipeline.copy, pipeline.consumed, 0));
+                }
+                staging::copy(dst, next, nbatch_fa, pipeline.copy);
+                CUDA_CHECK(cudaEventRecord(pipeline.ready, pipeline.copy));
+            }
+        } else if (pass.state) {
+            staging::copy(dst, pass, nbatch_fa, main_stream);
+        }
+    }
     ggml_cuda_kernel_launch(fattn_kernel, launch_params,
         (const float2 *) Q->data,
         (const char *) K_data,
@@ -1079,10 +1319,10 @@ void launch_fattn(
         sinks ? ((const float *) sinks->data) : nullptr,
         KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
-        !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
+        !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : output, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01, Q->ne[2], Q->ne[3],
-        int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
+        int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), muse_tree && !stream_k ? 0 : int32_t(Q->nb[3] / sizeof(float2)),
         K->ne[0], n_kv, K->ne[2], K->ne[3],
         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
@@ -1095,9 +1335,23 @@ void launch_fattn(
                            bias_indexed ? bias->ne[0] : 0,
                            bias_indexed ? bias_idxs->ne[0] : 0,
                            bias_indexed ? bias->ne[0]*bias->ne[1] : 0,
-                           bias_indexed ? init_fastdiv_values(gqa_ratio) : make_uint3(0, 0, 0)}
+                           bias_indexed ? init_fastdiv_values(gqa_ratio) : make_uint3(0, 0, 0),
+                           query_groups,
+                           tile_local ? static_cast<const int32_t *>(bounds->data) : nullptr,
+                           tile_local ? static_cast<const int32_t *>(kv_rows->data) : nullptr,
+                           tile_local ? static_cast<int>(n_kv_cols) : 0,
+                           prefix_share ? static_cast<const int32_t *>(bounds->data) : nullptr,
+                           prefix_share ? groups : -1, pass,
+                           {visibility ? static_cast<const uint32_t *>(bounds->data) + 2 : nullptr,
+                            tree ? static_cast<const int32_t *>(tree->data) : nullptr}}
     );
     CUDA_CHECK(cudaGetLastError());
+    if constexpr (staging::enabled) {
+        if (pipeline.copy && pass.index + 2 < pass.count) {
+            CUDA_CHECK(cudaEventRecord(pipeline.consumed, main_stream));
+        }
+    }
+    }
 
     if (stream_k) {
         if ((int)blocks_num.x % ntiles_dst == 0 && (int)blocks_num.x > ntiles_dst) {
@@ -1110,13 +1364,15 @@ void launch_fattn(
             const uint3 fd2 = init_fastdiv_values(ntiles_x);
 
             const dim3 block_dim_combine(DV, 1, 1);
-            const dim3 blocks_num_combine = {(unsigned)ntiles_dst, ncols1, ncols2};
+            const dim3 blocks_num_combine = {unsigned(groups*ntiles_dst), ncols1, ncols2};
 
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, 0, main_stream);
             ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2>, launch_params,
-                (float *) KQV->data, dst_tmp_meta.ptr,
+                output, dst_tmp_meta.ptr,
                  Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
-                 gqa_ratio, bpt, fd0, fd1, fd2);
+                 gqa_ratio, bpt, ntiles_dst, query_groups, fd0, fd1, fd2,
+                 prefix_share ? static_cast<const int32_t *>(bounds->data) : nullptr,
+                 prefix_share ? groups : -1, ntiles_KV, nbatch_fa, hybrid_meta);
         } else if (ntiles_dst % blocks_num.x != 0) {
             // General fixup for the cases where nblocks_stream_k < ntiles_dst.
             const int total_work = ntiles_KV * ntiles_dst;
@@ -1127,22 +1383,30 @@ void launch_fattn(
             const uint3 fd_k          = init_fastdiv_values(ntiles_KV);
 
             const dim3 block_dim_combine(DV, 1, 1);
-            const dim3 blocks_num_combine = {blocks_num.x, ncols1, ncols2};
+            const dim3 blocks_num_combine = {groups*blocks_num.x, ncols1, ncols2};
 
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, 0, main_stream);
             ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_general<DV, ncols1, ncols2>, launch_params,
-                (float *) KQV->data, dst_tmp_meta.ptr,
-                 Q->ne[1], Q->ne[2], gqa_ratio, total_work,
-                 fd_k_j_z_ne12, fd_k_j_z, fd_k_j, fd_k);
+                output, dst_tmp_meta.ptr,
+                 Q->ne[1], Q->ne[2], gqa_ratio, total_work, blocks_num.x, query_groups,
+                 fd_k_j_z_ne12, fd_k_j_z, fd_k_j, fd_k, hybrid_meta);
         }
     } else if (parallel_blocks > 1) {
         const dim3 block_dim_combine(DV, 1, 1);
-        const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
+        const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], groups*Q->ne[3]);
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
         launch_fattn_combine_results<DV>(launch_params,
-            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
+            dst_tmp.ptr, dst_tmp_meta.ptr, output, parallel_blocks, grouped_grid ? query_groups : nullptr);
+    }
+    if (grouped_grid) {
+        const int floats4_per_query = DV*Q->ne[2]/4;
+        const ggml_cuda_kernel_launch_params gather_params{
+            {unsigned((floats4_per_query + 127)/128), unsigned(Q->ne[1]), 1}, {128, 1, 1}, 0, main_stream};
+        ggml_cuda_kernel_launch(muse_tree_pick_attention, gather_params,
+                static_cast<float4 *>(KQV->data), reinterpret_cast<const float4 *>(output),
+                query_groups, floats4_per_query, groups);
     }
     CUDA_CHECK(cudaGetLastError());
 }

@@ -1,4 +1,5 @@
 #include "mtmd-subcontext.h"
+#include "muse-38l-vision.h"
 #include "models/models.h"
 #include "mtmd-impl.h"
 #include "mtmd.h"
@@ -962,6 +963,10 @@ struct mtmd_context {
             }
         }
 
+        const bool vision_offload = muse38l_vision::enabled();
+        if (vision_offload && !muse38l_vision::is_secondary_gpu(ctx_params.use_gpu, ctx_params.device)) {
+            throw std::runtime_error("MUSE_38L_VISION requires --mmproj-device CUDA1");
+        }
         ggml_backend_dev_t device = mtmd_select_device(ctx_params.use_gpu, ctx_params.device);
 
         mtmd_model_params model_params;
@@ -974,7 +979,16 @@ struct mtmd_context {
         ggml_backend_buffer_type_t buft = device
             ? ggml_backend_dev_buffer_type(device)
             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+        if (vision_offload && (!buft || ggml_backend_buft_get_device(buft) != device ||
+                ggml_backend_buft_is_host(buft))) {
+            throw std::runtime_error("Muse 38l vision: CUDA1 device memory unavailable");
+        }
         models = mtmd_model_load(mmproj_fname, model_params, buft);
+
+        if (vision_offload && (!models.v || models.v->proj_type != PROJECTOR_TYPE_MUSE_GLIMMER ||
+                models.a || models.gen_a)) {
+            throw std::runtime_error("MUSE_38L_VISION requires a Muse Glimmer vision projector");
+        }
 
         // soprano and pocket-tts without voice cloning have no encoder
         if (!models.v && !models.a && !models.gen_a) {
@@ -990,7 +1004,7 @@ struct mtmd_context {
 
         // no_alloc only measures memory, nothing is computed
         backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
-                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data);
+                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data, vision_offload);
 
         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
         mtmd_subctx_params sctx_params {

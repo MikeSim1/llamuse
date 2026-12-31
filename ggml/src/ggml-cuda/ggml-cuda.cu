@@ -1,11 +1,23 @@
+#include "../muse-fastpp.h"
+#include "../muse-38kn.h"
+#include "../muse-38kn-selector.h"
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
+#include "muse-38kn-sampling-proc.h"
 
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common-arch.cuh"
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
+#include "ggml-cuda/common.cuh"
+#include "ggml-cuda/muse-38l-runtime.cuh"
+#include "ggml-cuda/muse-next-interface.cuh"
+#include "ggml-cuda/muse-hook.cuh"
+#include "ggml-cuda/muse-38kn-weight-transfer.cuh"
+#include "ggml-cuda/muse-38f-dispatch.cuh"
+#include "ggml-cuda/muse-38f-iq1m-direct.cuh"
+#include "ggml-cuda/muse-38f-prefill-iq1m.cuh" 
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
@@ -29,6 +41,10 @@
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
+#include "../muse-38j-mask.h"
+#include "muse-38g.h"
+#include "ggml-cuda/dense-attention-policy.h"
+#include "ggml-cuda/fp8.cuh" 
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -704,6 +720,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     size_t pool_size = 0;
     size_t max_size = CUDA_POOL_VMM_MAX_SIZE;
     size_t granularity;
+#ifdef MUSE_38G_VMM_CAPTURE
+    bool muse_capture_no_growth = false;
+#endif
 #if defined(GGML_USE_HIP)
     std::vector<std::pair<CUdeviceptr, size_t>> mappings;
 #endif
@@ -736,6 +755,11 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         size_t avail = pool_size - pool_used;
 
         if (size > avail) {
+#ifdef MUSE_38G_VMM_CAPTURE
+            if (muse_capture_no_growth) {
+                throw muse_38g_capture_growth{};
+            }
+#endif
             // round up to the next multiple of the granularity
             size_t reserve_size = size - avail;
             reserve_size = granularity * ((reserve_size + granularity - 1) / granularity);
@@ -898,6 +922,20 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
     return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_leg(ctx, device));
 }
 
+// TP branch graphs can reuse intermediate addresses only in the stable VMM
+// pool of their own context. Forbid arena growth while capturing.
+bool * muse38l::capture_guard(ggml_backend_cuda_context & ctx) {
+#ifdef MUSE_38G_VMM_CAPTURE
+    auto * p = dynamic_cast<ggml_cuda_pool_vmm *>(&ctx.pool());
+    if (p && p->pool_used == 0) {
+        return &p->muse_capture_no_growth;
+    }
+#else
+    GGML_UNUSED(ctx);
+#endif
+    return nullptr;
+}
+
 ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     device(device),
     name(GGML_CUDA_NAME + std::to_string(device)),
@@ -1057,6 +1095,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
+    void * mapped_host = nullptr;
+    size_t mapped_size = 0;
+    bool selector_buffer = false;
+    void * selector_cache = nullptr;
     std::string name;
 
 #ifdef GGML_USE_HIP
@@ -1177,12 +1219,30 @@ struct ggml_backend_cuda_buffer_context {
             CUDA_CHECK(cudaStreamDestroy(staged_stream));
         }
 #endif // GGML_USE_HIP
-        CUDA_CHECK(cudaFree(dev_ptr));
+        if (mapped_host) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            if (selector_cache) {
+                CUDA_CHECK(cudaFree(selector_cache));
+            }
+            if (!selector_buffer) {
+                muse_lc_release(mapped_host, mapped_size);
+            }
+            CUDA_CHECK(cudaFreeHost(mapped_host));
+        } else {
+            CUDA_CHECK(cudaFree(dev_ptr));
+        }
     }
 };
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) muse38l::changed();
+    extern void muse_next_weight_release(ggml_backend_buffer_t);
+    extern void muse_next_tensor_release(ggml_backend_buffer_t);
+    muse_next_tensor_release(buffer);
+    muse_next_weight_release(buffer);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    if (dense_attention::enabled() && !ctx->mapped_host) dense_attention_release(ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -1198,6 +1258,27 @@ static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t buffer) {
 static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+    if (tensor->view_src && (muse_native::live(tensor->view_src) || muse38kn_weight::live(tensor->view_src))) {
+        GGML_ABORT("Packed CUDA weights cannot be aliased through a tensor view");
+    }
+    // This exact choice must agree with get_alloc_size. The sharded math
+    // works directly on canonical GGUF blocks, including the strided down shard.
+    const bool canonical_38l = muse38l::canonical(tensor, ctx->device);
+    if (canonical_38l) {
+        muse38l::changed();
+    }
+    if (!canonical_38l && muse_native::mark(tensor,ctx->device)) {
+        return GGML_STATUS_SUCCESS;
+    }
+    if (ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+        !canonical_38l && !ctx->mapped_host && muse38kn_weight::mark(tensor, ctx->device)) {
+        return GGML_STATUS_SUCCESS;
+    }
+    if (int m=canonical_38l ? 0 : muse_hook::choose(tensor,ctx->device)) {
+        GGML_ASSERT(!tensor->extra && ggml_backend_buffer_get_usage(buffer)!=GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+        tensor->extra=muse_hook::packed+m;
+        return GGML_STATUS_SUCCESS;
+    }
     if (tensor->view_src != NULL) {
         assert(tensor->view_src->buffer->buft == buffer->buft);
         return GGML_STATUS_SUCCESS;
@@ -1210,6 +1291,10 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
 
         if (padded_size > original_size) {
             ggml_cuda_set_device(ctx->device);
+            if (ctx->mapped_host) {
+                std::memset((char *)tensor->data+original_size,0,padded_size-original_size);
+                return GGML_STATUS_SUCCESS;
+            }
             CUDA_CHECK(cudaMemsetAsync((char *)tensor->data + original_size, 0, padded_size - original_size, cudaStreamPerThread));
             CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
         }
@@ -1218,6 +1303,16 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
 }
 
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    muse38l::changed(tensor);
+    if (muse38kn_weight::live(tensor)) {
+        auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
+        ggml_cuda_set_device(ctx->device);
+        std::vector<uint8_t> bytes(size, value);
+        muse38kn_weight::transfer(tensor, bytes.data(), offset, size, cudaStreamPerThread, true);
+        return;
+    }
+    GGML_ASSERT(!muse_hook::mode(tensor));
+
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1226,9 +1321,25 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 }
 
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    muse38l::changed(tensor);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    if (muse38kn_weight::live(tensor)) {
+        muse38kn_weight::transfer(tensor, const_cast<void *>(data), offset, size, cudaStreamPerThread, true);
+        return;
+    }
+    if (!muse38l::canonical(tensor, 0)) {
+        if (tensor->type==GGML_TYPE_IQ2_S) muse_next_prepare_tensor_core(tensor);
+        if (muse_native::upload(tensor, data, offset, size)) return;
+        extern void muse_next_weight_upload(const ggml_tensor *, const void *, size_t, size_t);
+        muse_next_weight_upload(tensor, data, offset, size);
+    }
+    if(int m=muse_hook::mode(tensor)){
+        GGML_ASSERT(offset==0 && size==ggml_nbytes(tensor));
+        muse_hook::upload(data,tensor->data,int(tensor->ne[0]),int(tensor->ne[1]),m,muse_hook::packed_bytes(tensor,m),tensor->name);
+        return;
+    }
 #ifdef GGML_USE_HIP
     if (size >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
             ctx->memcpy_host_to_device_staged(
@@ -1242,6 +1353,15 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 }
 
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    if (muse_native::download(tensor, data, offset, size)) return;
+    if (muse38kn_weight::live(tensor)) {
+        auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
+        ggml_cuda_set_device(ctx->device);
+        muse38kn_weight::transfer(tensor, data, offset, size, cudaStreamPerThread, false);
+        return;
+    }
+    GGML_ASSERT(!muse_hook::mode(tensor));
+
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1251,6 +1371,16 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    muse38l::changed(tensor);
+    if (muse38kn_weight::live(tensor)) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_backend_cuda_buffer_set_tensor(buffer, tensor, static_cast<const uint8_t *>(data) + i*stride_data,
+                                               offset + i*stride_tensor, size);
+        }
+        return;
+    }
+    GGML_ASSERT(!muse_hook::mode(tensor));
+
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1269,6 +1399,15 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
 
 static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    if (muse38kn_weight::live(tensor)) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_backend_cuda_buffer_get_tensor(buffer, tensor, static_cast<uint8_t *>(data) + i*stride_data,
+                                               offset + i*stride_tensor, size);
+        }
+        return;
+    }
+    GGML_ASSERT(!muse_hook::mode(tensor));
+
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1278,6 +1417,17 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 }
 
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    for (size_t j = 0; j < n_tensors; ++j) muse38l::changed(tensors[j]);
+    for (size_t j = 0; j < n_tensors; ++j) {
+        if (muse38kn_weight::live(tensors[j])) {
+            for (size_t i = 0; i < n_tensors; ++i) {
+                ggml_backend_cuda_buffer_set_tensor(buffer, tensors[i], data[i], offsets[i], sizes[i]);
+            }
+            return;
+        }
+        GGML_ASSERT(!muse_hook::mode(tensors[j]));
+    }
+
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1303,6 +1453,16 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors, void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    for (size_t j = 0; j < n_tensors; ++j) {
+        if (muse38kn_weight::live(tensors[j])) {
+            for (size_t i = 0; i < n_tensors; ++i) {
+                ggml_backend_cuda_buffer_get_tensor(buffer, tensors[i], data[i], offsets[i], sizes[i]);
+            }
+            return;
+        }
+        GGML_ASSERT(!muse_hook::mode(tensors[j]));
+    }
+
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1328,6 +1488,12 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    muse38l::changed(dst);
+    if (muse38kn_weight::live(src) || muse38kn_weight::live(dst)) {
+        return false; // The backend fallback uses logical get/set operations.
+    }
+    GGML_ASSERT(!muse_hook::mode(src) && !muse_hook::mode(dst));
+
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
@@ -1336,7 +1502,8 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
         const int dst_physical = ggml_cuda_get_physical_device(dst_ctx->device);
         if (src_physical == dst_physical) {
-            CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(src), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+            CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(src),
+                src_ctx->mapped_host || dst_ctx->mapped_host ? cudaMemcpyDefault : cudaMemcpyDeviceToDevice, cudaStreamPerThread));
         } else {
 #ifdef GGML_CUDA_NO_PEER_COPY
             return false;
@@ -1345,6 +1512,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 #endif
         }
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        if (dst_ctx->mapped_host && (muse38g::active() || dense_attention::adaptive_refresh_enabled())) {
+            muse_38g_kv_external_write(dst, 0, ggml_nbytes(src));
+        }
         return true;
     }
     return false;
@@ -1353,6 +1523,14 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors) {
+    for (size_t j = 0; j < n_tensors; ++j) muse38l::changed(dsts[j]);
+    for (size_t j = 0; j < n_tensors; ++j) {
+        if (muse38kn_weight::live(srcs[j]) || muse38kn_weight::live(dsts[j])) {
+            return false;
+        }
+        GGML_ASSERT(!muse_hook::mode(srcs[j]) && !muse_hook::mode(dsts[j]));
+    }
+
     ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     for (size_t i = 0; i < n_tensors; i++) {
@@ -1386,7 +1564,8 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
         const int dst_physical = ggml_cuda_get_physical_device(dst_ctx_i->device);
         if (src_physical == dst_physical) {
-            CUDA_CHECK(cudaMemcpyAsync(dsts[i]->data, srcs[i]->data, ggml_nbytes(srcs[i]), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+            CUDA_CHECK(cudaMemcpyAsync(dsts[i]->data, srcs[i]->data, ggml_nbytes(srcs[i]),
+                src_ctx->mapped_host || dst_ctx_i->mapped_host ? cudaMemcpyDefault : cudaMemcpyDeviceToDevice, cudaStreamPerThread));
         } else {
 #ifdef GGML_CUDA_NO_PEER_COPY
             GGML_ABORT("peer copy not supported");
@@ -1397,13 +1576,27 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
     }
 
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    if (muse38g::active() || dense_attention::adaptive_refresh_enabled()) {
+        for (size_t i = 0; i < n_tensors; ++i) {
+            const auto * buf = dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
+            const auto * target = static_cast<ggml_backend_cuda_buffer_context *>(buf->context);
+            if (target->mapped_host) muse_38g_kv_external_write(dsts[i], 0, ggml_nbytes(srcs[i]));
+        }
+    }
     return true;
 }
 
 static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) muse38l::changed();
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    if (ctx->mapped_host) {
+        CUDA_CHECK(cudaDeviceSynchronize());
+        muse_lc_release(ctx->mapped_host, buffer->size);
+        std::memset(ctx->mapped_host,value,buffer->size);
+        return;
+    }
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1469,6 +1662,10 @@ static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_ty
 static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
 
+    if (!muse38l::canonical(tensor, buft_ctx->device)) {
+        if (const size_t bytes=muse_native::allocation_bytes(tensor,buft_ctx->device)) return bytes;
+        if (int m=muse_hook::choose(tensor,buft_ctx->device)) return muse_hook::packed_bytes(tensor,m);
+    }
     size_t size = tensor->op == GGML_OP_FLASH_ATTN_EXT
         ? ggml_cuda_flash_attn_ext_get_alloc_size(buft_ctx->device, tensor)
         : ggml_nbytes(tensor);
@@ -1521,6 +1718,267 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
 
     return &ggml_backend_cuda_buffer_types[device];
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Mapped system RAM for the bulk global KV allocation. No host-side
+// arithmetic or implicit migration. The CUDA schedule and attention kernels
+// see a stable pointer, including during graph capture and replay.
+static ggml_backend_buffer_t muse_cuda_host_kv_alloc(ggml_backend_buffer_type_t buft,size_t size) {
+    if (size<(8u<<20)) {
+        // The small rotation matrices follow the KV buft but stay on device.
+        return ggml_backend_cuda_buffer_type_alloc_buffer(buft,size);
+    }
+    if (size>(size_t(8)<<30)) return nullptr;
+    const int device=((ggml_backend_cuda_buffer_type_context *)buft->context)->device;
+    ggml_cuda_set_device(device);
+    void * host=nullptr;
+    void * mapped=nullptr;
+    const unsigned flags = cudaHostAllocMapped |
+        (muse38l::requested("MUSE_38L_KV") ? cudaHostAllocPortable : 0);
+    auto err=cudaHostAlloc(&host,size,flags);
+    if (err==cudaSuccess) err=cudaHostGetDevicePointer(&mapped,host,0);
+    if (err!=cudaSuccess || mapped!=host || uintptr_t(mapped)%128) {
+        GGML_LOG_ERROR("Muse host KV unavailable, %.2f MiB, %s, UVA alias required\n",
+            size/1048576.,cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        if(host) cudaFreeHost(host);
+        return nullptr;
+    }
+    auto * ctx=new ggml_backend_cuda_buffer_context(device,mapped);
+    ctx->mapped_host=host;
+    ctx->mapped_size=size;
+    ggml_backend_buffer_i iface=ggml_backend_cuda_buffer_interface;
+    iface.set_tensor=[](ggml_backend_buffer_t,ggml_tensor * t,const void * data,size_t off,size_t bytes) {
+        std::memcpy((char *)t->data+off,data,bytes);
+        if (muse38g::active() || dense_attention::adaptive_refresh_enabled()) muse_38g_kv_external_write(t, off, bytes);
+    };
+    iface.get_tensor=[](ggml_backend_buffer_t,const ggml_tensor * t,void * data,size_t off,size_t bytes) {
+        std::memcpy(data,(const char *)t->data+off,bytes);
+    };
+    iface.memset_tensor=[](ggml_backend_buffer_t,ggml_tensor * t,uint8_t value,size_t off,size_t bytes) {
+        std::memset((char *)t->data+off,value,bytes);
+        if (muse38g::active() || dense_attention::adaptive_refresh_enabled()) muse_38g_kv_external_write(t, off, bytes);
+    };
+    iface.set_tensor_n=nullptr;
+    iface.get_tensor_n=nullptr;
+    iface.set_tensor_2d=nullptr;
+    iface.get_tensor_2d=nullptr;
+    GGML_LOG_INFO("Muse host KV active on CUDA%d, %.2f MiB mapped RAM\n",device,size/1048576.);
+    return ggml_backend_buffer_init(buft,iface,ctx,size);
+}
+
+static void muse_cuda_kv_transfer(ggml_tensor * const * local, ggml_tensor * const * mapped, size_t count, bool to_gpu) {
+    GGML_ASSERT(count==26);
+    ggml_cuda_set_device(0);
+    // Prefix crossings are rare. Finish both queued branch copies and
+    // outstanding prompt tiles, move the exact KV bytes, then allow the
+    // graph for the new attention width to run.
+    CUDA_CHECK(cudaDeviceSynchronize());
+    if (to_gpu && muse38kn::enabled(27) && muse_gsq_fastpp()) {
+        auto * owner = mapped[0]->buffer;
+        if (std::all_of(mapped, mapped + count, [owner](const auto * t) { return t->buffer == owner; })) {
+            muse_lc_return_prefix(ggml_backend_buffer_get_base(owner), ggml_backend_buffer_get_size(owner));
+        }
+    }
+    for (size_t i=0;i<count;++i) {
+        const size_t bytes = ggml_nbytes(local[i]);
+        GGML_ASSERT(ggml_is_contiguous(local[i]) && ggml_is_contiguous(mapped[i]) &&
+                    local[i]->nb[1]==mapped[i]->nb[1] && bytes<=ggml_nbytes(mapped[i]) &&
+                    local[i]->buffer->buft==ggml_backend_cuda_buffer_type(0) &&
+                    static_cast<ggml_backend_cuda_buffer_context *>(mapped[i]->buffer->context)->mapped_host);
+        if (to_gpu) {
+            CUDA_CHECK(cudaMemcpyAsync(local[i]->data,mapped[i]->data,bytes,cudaMemcpyHostToDevice,cudaStreamPerThread));
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(mapped[i]->data,local[i]->data,bytes,cudaMemcpyDeviceToHost,cudaStreamPerThread));
+            muse_lc_borrow_prefix(mapped[i]->data, local[i]->data, local[i]->ne[1], local[i]->nb[1]);
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    if (std::getenv("MUSE_PREFIX_CHECK")) {
+        std::vector<unsigned char> tmp;
+        for (size_t i=0;i<count;++i) {
+            tmp.resize(ggml_nbytes(local[i]));
+            CUDA_CHECK(cudaMemcpy(tmp.data(),local[i]->data,tmp.size(),cudaMemcpyDeviceToHost));
+            GGML_ASSERT(std::memcmp(tmp.data(),mapped[i]->data,tmp.size())==0);
+        }
+        GGML_LOG_INFO("Muse prefix transfer to %s matched all 26 tensor prefixes\n",to_gpu?"CUDA0":"RAM");
+    }
+}
+
+static ggml_backend_buffer_type_t muse_cuda_host_kv_type(ggml_backend_buffer_type_t base) {
+    if (!base || base!=ggml_backend_cuda_buffer_type(0)) return nullptr;
+    static ggml_backend_buffer_type mapped=[](ggml_backend_buffer_type_t src) {
+        auto t=*src;
+        static ggml_backend_cuda_buffer_type_context ctx{0,"CUDA0_Mapped_KV"};
+        t.context=&ctx;
+        t.iface.alloc_buffer=muse_cuda_host_kv_alloc;
+        return t;
+    }(base);
+    return &mapped;
+}
+
+static ggml_backend_cuda_buffer_context * muse_38kn_selector_context(ggml_backend_buffer_t buffer) {
+    if (!buffer || !ggml_backend_buffer_is_cuda(buffer)) {
+        return nullptr;
+    }
+    auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
+    return ctx->selector_buffer ? ctx : nullptr;
+}
+
+muse38kn::selector::cache_view ggml_cuda_muse_38kn_selector_cache(const ggml_tensor * src, int device) {
+    if (!src || src->view_src || src->ne[0] != muse38kn::selector::rank) {
+        return {};
+    }
+    auto * ctx = muse_38kn_selector_context(src->buffer);
+    if (!ctx || ctx->device != device) {
+        return {};
+    }
+    auto result = muse38kn::selector::make_view(ctx->selector_cache, muse38kn::selector::table_index(src->name));
+    result.mapped = true;
+    return result;
+}
+
+static bool muse_38kn_selector_cached(const ggml_tensor * src, int32_t token) {
+    if (!muse38kn::validate() || !src || token < 0 || token >= src->ne[1]) {
+        return false;
+    }
+    const auto state = ggml_cuda_muse_38kn_selector_cache(src, 0);
+    if (!state.tags) {
+        return false;
+    }
+    ggml_cuda_set_device(0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    uint32_t tag = 0;
+    const auto slot = muse38kn::selector::slot_for(token);
+    CUDA_CHECK(cudaMemcpy(&tag, state.tags + slot, sizeof(tag), cudaMemcpyDeviceToHost));
+    return tag == uint32_t(token) + 1;
+}
+
+static void muse_38kn_selector_reset(ggml_backend_cuda_buffer_context & ctx) {
+    ggml_cuda_set_device(ctx.device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    if (ctx.selector_cache) {
+        CUDA_CHECK(cudaMemsetAsync(ctx.selector_cache, 0, 2 * muse38kn::selector::tag_bytes, cudaStreamPerThread));
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    }
+}
+
+static ggml_backend_buffer_t muse_38kn_selector_alloc(ggml_backend_buffer_type_t buft, size_t size) {
+    using namespace muse38kn::selector;
+    const auto cpu_buffer = [&] {
+        return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    };
+    if (size == 0 || size > mapped_limit || ggml_cuda_pinned_memory_disabled()) {
+        return cpu_buffer();
+    }
+    const int device = static_cast<const ggml_backend_cuda_buffer_type_context *>(buft->context)->device;
+    ggml_cuda_set_device(device);
+
+    void * host = nullptr;
+    void * device_alias = nullptr;
+    cudaError_t status = cudaHostAlloc(&host, size, cudaHostAllocMapped);
+    if (status == cudaSuccess) {
+        status = cudaHostGetDevicePointer(&device_alias, host, 0);
+    }
+    if (status != cudaSuccess || !host || host != device_alias || uintptr_t(host) % alignment != 0) {
+        (void) cudaGetLastError();
+        if (host) {
+            CUDA_CHECK(cudaFreeHost(host));
+        }
+        GGML_LOG_INFO("Muse selector mapping unavailable. Using CPU weights for %.2f MiB\n", size / 1048576.0);
+        return cpu_buffer();
+    }
+
+    auto ctx = std::make_unique<ggml_backend_cuda_buffer_context>(device, device_alias);
+    ctx->mapped_host = host;
+    ctx->mapped_size = size;
+    ctx->selector_buffer = true;
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    status = cudaMemGetInfo(&free_bytes, &total_bytes);
+    if (status == cudaSuccess && free_bytes >= cache_bytes + cache_cutoff) {
+        status = cudaMalloc(&ctx->selector_cache, cache_bytes);
+        if (status == cudaSuccess) {
+            status = cudaMemsetAsync(ctx->selector_cache, 0, 2 * tag_bytes, cudaStreamPerThread);
+            if (status == cudaSuccess) {
+                status = cudaStreamSynchronize(cudaStreamPerThread);
+            }
+        }
+        if (status != cudaSuccess && ctx->selector_cache) {
+            CUDA_CHECK(cudaFree(ctx->selector_cache));
+            ctx->selector_cache = nullptr;
+        }
+    }
+    if (status != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
+
+    ggml_backend_buffer_i iface = ggml_backend_cuda_buffer_interface;
+    iface.set_tensor = [](ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t off, size_t bytes) {
+        auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
+        muse_38kn_selector_reset(*ctx);
+        std::memcpy(static_cast<char *>(tensor->data) + off, data, bytes);
+    };
+    iface.get_tensor = [](ggml_backend_buffer_t, const ggml_tensor * tensor, void * data, size_t off, size_t bytes) {
+        std::memcpy(data, static_cast<const char *>(tensor->data) + off, bytes);
+    };
+    iface.memset_tensor = [](ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t off, size_t bytes) {
+        auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
+        muse_38kn_selector_reset(*ctx);
+        std::memset(static_cast<char *>(tensor->data) + off, value, bytes);
+    };
+    iface.clear = [](ggml_backend_buffer_t buffer, uint8_t value) {
+        auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
+        muse_38kn_selector_reset(*ctx);
+        std::memset(ctx->mapped_host, value, ctx->mapped_size);
+    };
+    iface.set_tensor_n = nullptr;
+    iface.get_tensor_n = nullptr;
+    iface.cpy_tensor_n = nullptr;
+    iface.set_tensor_2d = nullptr;
+    iface.get_tensor_2d = nullptr;
+    iface.cpy_tensor = nullptr;
+
+    GGML_LOG_INFO("Muse selector mapping active on CUDA%d, %.2f MiB mapped RAM and %.2f MiB GPU row cache\n",
+            device, size / 1048576.0, ctx->selector_cache ? cache_bytes / 1048576.0 : 0.0);
+    return ggml_backend_buffer_init(buft, iface, ctx.release(), size);
+}
+
+static ggml_backend_buffer_type_t muse_38kn_selector_type(ggml_backend_buffer_type_t base) {
+    if (!muse38kn::enabled(12) || !base || base != ggml_backend_cuda_buffer_type(0) ||
+            ggml_cuda_info().devices[0].cc != GGML_CUDA_CC_AMPERE_GA10X) {
+        return nullptr;
+    }
+    static ggml_backend_buffer_type mapped = [](ggml_backend_buffer_type_t src) {
+        auto type = *src;
+        static ggml_backend_cuda_buffer_type_context ctx{0, "CUDA0_Mapped_Selector"};
+        type.context = &ctx;
+        type.iface.alloc_buffer = muse_38kn_selector_alloc;
+        return type;
+    }(base);
+    return &mapped;
+}
+
+// Slot files already serialize contiguous runs. Only expose the allocation
+// when the backend owns a mapped host alias for the complete requested run.
+// The caller holds a synchronized slot for the duration of the file I/O.
+static void * muse_38k_mapped_io(ggml_tensor * t, size_t offset, size_t bytes, bool restore) {
+    if (!t || !t->buffer || !t->data || !bytes || t->type != GGML_TYPE_Q4_0 ||
+            t->ne[0] != 256 || !ggml_is_contiguous(t) || !t->nb[1] ||
+            offset%t->nb[1] || bytes%t->nb[1] ||
+            t->buffer->buft != muse_cuda_host_kv_type(ggml_backend_cuda_buffer_type(0))) return nullptr;
+    const size_t size = ggml_nbytes(t);
+    if (offset > size || bytes > size-offset) return nullptr;
+    const auto * ctx = static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context);
+    if (!ctx || !ctx->mapped_host || ctx->dev_ptr != ctx->mapped_host) return nullptr;
+    const uintptr_t begin = uintptr_t(ctx->mapped_host);
+    const uintptr_t data = uintptr_t(t->data);
+    if (data < begin || data-begin > ctx->mapped_size || size > ctx->mapped_size-(data-begin)) return nullptr;
+    // Invalidate first so a short file read cannot leave stale GPU evidence.
+    if (restore) muse_38g_kv_external_write(t, offset, bytes);
+    return static_cast<char *>(t->data) + offset;
+}
+#endif
 
 // Communication context for multi-GPU AllReduce during tensor parallelism.
 //
@@ -1996,6 +2454,22 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 //}
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+    if (muse38kn::enabled(1)) {
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (!muse38kn_weight::live(dst->src[i]) || (i == 0 && dst->op == GGML_OP_MUL_MAT)) {
+                continue;
+            }
+            // Other operations get canonical weights for the duration of their launch.
+            ggml_tensor logical = *dst->src[i];
+            ggml_tensor op = *dst;
+            ggml_cuda_pool_alloc<uint32_t> original(ctx.pool(), ggml_nbytes(&logical)/sizeof(uint32_t));
+            muse38kn_weight::unpack(&logical, original.get(), ctx.stream());
+            logical.data = original.get();
+            logical.extra = nullptr;
+            op.src[i] = &logical;
+            return ggml_cuda_compute_forward(ctx, &op);
+        }
+    }
     switch (dst->op) {
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
@@ -2377,13 +2851,29 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
 static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+    muse38l::release(*cuda_ctx);
     delete cuda_ctx;
     delete backend;
 }
 
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    muse38l::changed(tensor);
+    if (muse38kn_weight::live(tensor)) {
+        auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+        ggml_cuda_set_device(ctx->device);
+        muse38kn_weight::transfer(tensor, const_cast<void *>(data), offset, size, ctx->stream(), true);
+        return;
+    }
+    GGML_ASSERT(!muse_hook::mode(tensor));
+
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (muse_38kn_selector_context(buf)) {
+        ggml_backend_tensor_set(tensor, data, offset, size);
+        return;
+    }
+#endif
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
@@ -2391,8 +2881,22 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    if (muse38kn_weight::live(tensor)) {
+        auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+        ggml_cuda_set_device(ctx->device);
+        muse38kn_weight::transfer(tensor, data, offset, size, ctx->stream(), false);
+        return;
+    }
+    GGML_ASSERT(!muse_hook::mode(tensor));
+
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (muse_38kn_selector_context(buf)) {
+        ggml_backend_tensor_get(tensor, data, offset, size);
+        return;
+    }
+#endif
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
@@ -2401,8 +2905,26 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
 static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    muse38l::changed(tensor);
+    if (muse38kn_weight::live(tensor)) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_backend_cuda_set_tensor_async(backend, tensor, static_cast<const uint8_t *>(data) + i*stride_data,
+                                               offset + i*stride_tensor, size);
+        }
+        return;
+    }
+    GGML_ASSERT(!muse_hook::mode(tensor));
+
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (muse_38kn_selector_context(buf)) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_backend_tensor_set(tensor, static_cast<const char *>(data) + i * stride_data, offset + i * stride_tensor, size);
+        }
+        return;
+    }
+#endif
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
@@ -2412,8 +2934,25 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 
 static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    if (muse38kn_weight::live(tensor)) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_backend_cuda_get_tensor_async(backend, tensor, static_cast<uint8_t *>(data) + i*stride_data,
+                                               offset + i*stride_tensor, size);
+        }
+        return;
+    }
+    GGML_ASSERT(!muse_hook::mode(tensor));
+
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (muse_38kn_selector_context(buf)) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_backend_tensor_get(tensor, static_cast<char *>(data) + i * stride_data, offset + i * stride_tensor, size);
+        }
+        return;
+    }
+#endif
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
@@ -2422,9 +2961,20 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 }
 
 static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+    muse38l::changed(dst);
+    if (muse38kn_weight::live(src) || muse38kn_weight::live(dst)) {
+        return false;
+    }
+    GGML_ASSERT(!muse_hook::mode(src) && !muse_hook::mode(dst));
+
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (muse_38kn_selector_context(buf_src) || muse_38kn_selector_context(buf_dst)) {
+        return false;
+    }
+#endif
     if (!ggml_backend_is_cuda(backend_src) || !ggml_backend_is_cuda(backend_dst)) {
         return false;
     }
@@ -2485,6 +3035,9 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         // src and dst are on the same backend
         CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
     }
+    if (buf_ctx_dst->mapped_host && dense_attention::adaptive_refresh_enabled()) {
+        muse_38g_kv_external_write(dst, 0, ggml_nbytes(dst));
+    }
     return true;
 }
 
@@ -2497,6 +3050,8 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 
     GGML_UNUSED(backend);
 }
+
+#include "muse-38g-graph.cuh"
 
 #ifdef USE_CUDA_GRAPH
 static bool ggml_cuda_graph_debug_enabled() {
@@ -2514,6 +3069,10 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
         if (ggml_cuda_is_view_or_noop(node)) {
             continue;
+        }
+
+        if (muse_graph::mixed_write(node)) {
+            return false;
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
@@ -2538,7 +3097,89 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+#ifdef MUSE_38G_VMM_CAPTURE
+    if (const int rows = muse_graph::verification_width(cgraph)) {
+        // Metadata arenas may be shared by the two verification widths.
+        static const char muse_38kn_verify_keys[2] = {};
+        return muse_38kn_verify_keys + (rows == 16);
+    }
+#endif
+    // The low-memory placement puts the input projection and all draft
+    // blocks on CUDA1. Injection and proposals can have the same first-node
+    // address. Keep the two hot injection shapes distinct. UID and property
+    // checks still have to pass before a graph can be used.
+    static const bool separate = getenv("MUSE_DRAFT_GRAPHS") != nullptr;
+    if (separate && cgraph->n_nodes > 0 && cgraph->n_nodes < 120) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const auto * node = cgraph->nodes[i];
+            if (node->op != GGML_OP_MUL_MAT) continue;
+            const auto * w = node->src[0];
+            if (w->ne[0] == 33280 && w->ne[1] == 6656 && muse_hook::mode(w) != 0 &&
+                    (node->ne[1] == 8 || node->ne[1] == 16) && strcmp(w->name, "fc.weight") == 0) {
+                static const char injection[2] = {};
+                return injection + int(node->ne[1] == 16);
+            }
+            break;
+        }
+    }
     return cgraph->nodes[0];
+}
+
+static bool muse_prompt_capture(ggml_backend_cuda_context * ctx, ggml_cgraph * graph) {
+    static const int level = getenv("MUSE_PP_CAPTURE") ? atoi(getenv("MUSE_PP_CAPTURE")) : 0;
+    if (!level || (ctx->device != 0 && level != 2) || graph->n_nodes < 125) return false;
+    // Only the dedicated packed Muse target and enabled prefill tile sizes.
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const auto * op = graph->nodes[i];
+        if (op->op != GGML_OP_MUL_MAT) continue;
+        if (op->ne[1] != 64 && op->ne[1] != 128 &&
+                !(op->ne[1] == 256 && (muse_fastpp_enabled() || muse_gsq_fastpp() ||
+                    (muse_38f::enabled() && muse_38f::prefill_width(256))))) return false;
+        const auto * w = op->src[0];
+        if (w->ne[0] == 6656 && w->ne[1] == 19968 &&
+                (w->type == GGML_TYPE_IQ3_S || w->type == GGML_TYPE_IQ3_XXS || w->type == GGML_TYPE_IQ2_S) &&
+                muse_hook::mode(w) >= 3 && strncmp(w->name,"blk.",4) == 0) return true;
+    }
+    return false;
+}
+
+static bool muse_verify_capture(ggml_backend_cuda_context * ctx, ggml_cgraph * graph) {
+    static const bool enabled = [] {
+        const char * value = std::getenv("MUSE_VERIFY_CAPTURE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (!enabled || ctx->device != 0 || graph->n_nodes < 512 ||
+        ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_AMPERE_GA10X) {
+        return false;
+    }
+
+    // The packed Muse target verification graph changes when its active
+    // cache grows by a page. Capture the new short-history layout immediately
+    // rather than launching every node until the next round.
+    bool packed_muse = false;
+    bool verify_attention = false;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const auto * op = graph->nodes[i];
+        if (op->op == GGML_OP_FLASH_ATTN_EXT) {
+            const auto * q = op->src[0];
+            const auto * k = op->src[1];
+            const auto * v = op->src[2];
+            if (!q || !k || !v || !op->src[3] || q->ne[0] != 128 || q->ne[1] != 8 ||
+                q->ne[2] != 32 || q->ne[3] != 1 || k->ne[0] != 128 || k->ne[2] != 2 ||
+                k->ne[1] > 8192 || k->type != v->type ||
+                (k->type != GGML_TYPE_Q4_0 && k->type != GGML_TYPE_Q8_0)) {
+                return false;
+            }
+            verify_attention = true;
+        } else if (!packed_muse && op->op == GGML_OP_MUL_MAT && op->ne[1] == 8) {
+            const auto * w = op->src[0];
+            packed_muse = w && w->ne[0] == 6656 && w->ne[1] == 19968 &&
+                (w->type == GGML_TYPE_IQ3_S || w->type == GGML_TYPE_IQ3_XXS ||
+                 w->type == GGML_TYPE_IQ2_S || w->type == GGML_TYPE_IQ2_XXS) &&
+                muse_hook::mode(w) >= 3 && std::strncmp(w->name, "blk.", 4) == 0;
+        }
+    }
+    return packed_muse && verify_attention;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
@@ -2670,6 +3311,8 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
+#include "muse-next/verify/burst-backend.cuh"
+
 // end the capture of chunk `idx`, update or create its executable and launch it
 static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
     cudaGraph_t cuda_graph = nullptr;
@@ -2685,7 +3328,12 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
         graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
     }
-    CUDA_CHECK(cudaGraphDestroy(cuda_graph));
+#ifdef MUSE_38KN_BURST_GRAPH
+    if (!graph->conditional_burst.retain(cuda_graph))
+#endif
+    {
+        CUDA_CHECK(cudaGraphDestroy(cuda_graph));
+    }
 
     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
 
@@ -2694,7 +3342,11 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
-static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+#include "muse-residual.cuh"
+#include "muse-38g-persist.cuh"
+#include "muse-38kn-fusion-dispatch.cuh"
+static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key,
+                                                 [[maybe_unused]] const bool use_muse_segments) {
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
@@ -2799,8 +3451,111 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+#ifdef MUSE_38G_VMM_CAPTURE
+            auto *muse_pool = use_muse_segments && !should_launch_concurrent_events && cuda_ctx->curr_stream_no == 0
+                ? dynamic_cast<ggml_cuda_pool_vmm *>(&cuda_ctx->pool()) : nullptr;
+            const int muse_38kn_rows = muse_pool ? muse_graph::verification_width(cgraph) : 0;
+            if (muse_38kn_rows) {
+                cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(cuda_ctx->stream(), &status) != cudaSuccess ||
+                        status != cudaStreamCaptureStatusNone) {
+                    muse_pool = nullptr;
+                }
+            }
+            auto *muse_cache = muse_pool ? cuda_ctx->cuda_graph(graph_key) : nullptr;
+            const auto muse_plan = muse_cache && !muse_38kn_rows
+                ? muse_graph::plan(cgraph, ggml_backend_cuda_buffer_type(cuda_ctx->device)) : std::vector<int>{};
+            auto muse_type = muse_cache ? ggml_backend_cuda_buffer_type(cuda_ctx->device) : nullptr;
+            const auto muse_38kn_plan = muse_cache && muse_38kn_rows
+                ? muse38kn_graph::plan(cgraph->n_nodes, [&](int j) {
+                    return muse_graph::classify(cgraph->nodes[j], muse_type,
+                        cuda_ctx->device, muse_38kn_rows);
+                }) : std::vector<muse38kn_graph::range>{};
+            muse_38g_graph_segment *muse_capture = nullptr;
+            muse_38g_graph_segment *muse_warmup = nullptr;
+            int muse_first = -1;
+#endif
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+                bool capturing = use_cuda_graph;
+#ifdef MUSE_38G_VMM_CAPTURE
+                if (muse_warmup && i >= muse_warmup->end) {
+                    if (i != muse_warmup->end) {
+                        // A fused run crossed the proposed boundary. Keep the fused eager path.
+                        muse_warmup->capture_failed = true;
+                    }
+                    muse_warmup->warmed = muse_pool->pool_used == 0 &&
+                        muse_pool->pool_addr == muse_warmup->signature[0] &&
+                        muse_pool->pool_size == muse_warmup->signature[1] &&
+                        !ggml_cuda_internal_async_open(*cuda_ctx);
+                    muse_warmup = nullptr;
+                }
+                if (muse_capture && i >= muse_capture->end) {
+                    muse_pool->muse_capture_no_growth = false;
+                    const bool stable_pool = i == muse_capture->end && muse_pool->pool_used == 0 &&
+                        muse_pool->pool_addr == muse_capture->signature[0] &&
+                        muse_pool->pool_size == muse_capture->signature[1] &&
+                        !ggml_cuda_internal_async_open(*cuda_ctx);
+                    if (!stable_pool) {
+                        muse_graph::abandon_capture(*muse_capture, cuda_ctx->stream());
+                    }
+                    if (!stable_pool || !muse_graph::finish_capture(*muse_capture, cuda_ctx->stream())) {
+                        // Captured kernels were not executed. Run this interval eagerly.
+                        i = muse_first - 1;
+                        muse_capture = nullptr;
+                        continue;
+                    }
+                    muse_capture = nullptr;
+                }
+                const int muse_end = !muse_38kn_plan.empty() ? muse_38kn_plan[i].end :
+                    (!muse_plan.empty() ? muse_plan[i] : 0);
+                if (muse_cache && muse_end && muse_pool->pool_addr && muse_pool->pool_size &&
+                    muse_pool->pool_used == 0 && !ggml_cuda_internal_async_open(*cuda_ctx)) {
+                    const int end = muse_end;
+                    const auto stream = cuda_ctx->stream();
+                    const int segment_key = muse_38kn_rows ? i : muse_graph::segment_slot(i, cgraph->nodes[end]);
+                    auto &segment = muse_cache->muse_segments[segment_key];
+                    const bool same_binding = muse_38kn_rows && cgraph->uid && cgraph->uid == segment.graph_uid &&
+                        segment.end == end && segment.signature.size() >= 3 &&
+                        segment.signature[0] == muse_pool->pool_addr && segment.signature[1] == muse_pool->pool_size &&
+                        segment.signature[2] == reinterpret_cast<uintptr_t>(stream);
+                    if (!same_binding) {
+                        auto signature = muse_graph::describe_range(cgraph, i, end, *muse_pool, stream);
+                        if (segment.end != end || segment.signature != signature) {
+                            segment.reset();
+                            segment.warmed = false;
+                            segment.capture_failed = false;
+                            segment.end = end;
+                            segment.signature = std::move(signature);
+                        }
+                        segment.graph_uid = cgraph->uid;
+                    }
+                    if (segment.exec) {
+                        if (!muse_38kn_plan.empty() && muse_38kn_plan[i].attention) {
+                            // Keep all refresh bookkeeping live when the device kernels replay.
+                            ggml_cuda_muse_attention_refresh_check();
+                            muse_graph::log_resident_replay(muse_38kn_rows);
+                        }
+                        CUDA_CHECK(cudaGraphLaunch(segment.exec, stream));
+                        muse_graph::log_replay();
+                        prev_i = end - 1;
+                        i = end - 1;
+                        continue;
+                    } else if (!segment.warmed) {
+                        muse_warmup = &segment;
+                    } else if (!segment.capture_failed) {
+                        if (muse_graph::begin_capture(cuda_ctx->stream())) {
+                            muse_pool->muse_capture_no_growth = true;
+                            muse_capture = &segment;
+                            muse_first = i;
+                        } else {
+                            segment.capture_failed = true;
+                        }
+                    }
+                }
+                capturing = capturing || muse_capture != nullptr;
+                try {
+#endif
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
@@ -2852,13 +3607,107 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
-                int nodes_to_skip = ggml_cuda_fusion_disabled(cuda_ctx->device) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                // Parent weight and activation fusions must not consume a split
+                // projection before both branches have had a chance to claim it.
+                if (!capturing && !should_launch_concurrent_events && node->op == GGML_OP_MUL_MAT &&
+                    muse38l::tagged(node->src[0])) {
+                    const int consumed = muse38l::dispatch(*cuda_ctx, cgraph, i);
+                    if (consumed >= 0) {
+                        i += consumed; // zero is a fully handled attention projection
+                        continue;
+                    }
+                }
+                int nodes_to_skip = 0;
+                extern bool muse_next_graph_dispatch(ggml_backend_cuda_context &, ggml_cgraph *, int, bool);
+                if (muse_next_graph_dispatch(*cuda_ctx, cgraph, i, capturing)) {
+                    continue;
+                }
+                if (!ggml_cuda_fusion_disabled(cuda_ctx->device)) {
+                    static const bool joint = std::getenv("MUSE_JOINT") != nullptr;
+                    // This pair consumes the GLU entirely before writing the projection.
+                    // The scratch activation buffer is separate from graph allocations.
+                    static const bool joint_turing = std::getenv("MUSE_TURING_FUSION") != nullptr;
+                    static const int shared_gate = std::getenv("MUSE_SHARED_GATE") ? std::atoi(std::getenv("MUSE_SHARED_GATE")) : 0;
+                    static const bool fuse_sigmoid = std::getenv("MUSE_ATTN_GATE") && std::atoi(std::getenv("MUSE_ATTN_GATE"))==1;
+                    static const bool residual = std::getenv("MUSE_RESIDUAL") && std::atoi(std::getenv("MUSE_RESIDUAL"))==1;
+                    extern int muse38kn_fuse_head(ggml_backend_cuda_context &, const ggml_cgraph *, int);
+                    if (!capturing && !should_launch_concurrent_events && node->op == GGML_OP_MUL_MAT &&
+                        node->ne[0] == 202048 && (nodes_to_skip = muse38kn_fuse_head(*cuda_ctx, cgraph, i)) != 0) {
+                        // The final logits and partial winners share the projection epilogue.
+                    } else if (!should_launch_concurrent_events && node->op == GGML_OP_RMS_NORM &&
+                        (nodes_to_skip = muse38g::persist_qk(*cuda_ctx, cgraph, i)) != 0) {
+                        // Both outputs have already been written by the fused dispatch.
+                    } else if ((residual || muse38kn::enabled(7) || muse38kn::enabled(35)) &&
+                        !should_launch_concurrent_events && node->op == GGML_OP_RMS_NORM &&
+                        (nodes_to_skip = muse_residual::combine(*cuda_ctx, cgraph, i, residual || muse38kn::enabled(7))) != 0) {
+                        // The retained residual and normalized rows are already written.
+                    } else if ((fuse_sigmoid || muse38kn::enabled(7)) && cuda_ctx->device==0 && !should_launch_concurrent_events &&
+                        node->op==GGML_OP_UNARY && i+2<cgraph->n_nodes && node->ne[0]==4096 &&
+                        !muse38l::tagged(cgraph->nodes[i+2]->src[0]) &&
+                        (node->ne[1] <= (muse_38f::enabled() ? 16 : 8) ||
+                         (muse38kn::enabled(7) && node->ne[1] >= 64 && node->ne[1] <= 512 && node->ne[1] % 64 == 0)) &&
+                        cgraph->nodes[i+1]->op==GGML_OP_MUL && cgraph->nodes[i+2]->op==GGML_OP_MUL_MAT &&
+                        !ggml_cuda_internal_async_reads(*cuda_ctx,cgraph->nodes[i+1]) &&
+                        !ggml_cuda_internal_async_reads(*cuda_ctx,cgraph->nodes[i+2]) &&
+                        ggml_can_fuse_subgraph(cgraph,i,{GGML_OP_UNARY,GGML_OP_MUL,GGML_OP_MUL_MAT},{i+2}) &&
+                        muse_hook::attention_gate(*cuda_ctx,node,cgraph->nodes[i+1],cgraph->nodes[i+2],muse_hook::mode(cgraph->nodes[i+2]->src[0]))) {
+                        nodes_to_skip=2;
+                    } else if (!should_launch_concurrent_events && node->op == GGML_OP_MUL_MAT &&
+                               muse38kn::fuse_ffn_swiglu(*cuda_ctx, cgraph, i)) {
+                        nodes_to_skip = 2;
+                    } else if (shared_gate && cuda_ctx->device==0 && !should_launch_concurrent_events &&
+                        node->op==GGML_OP_MUL_MAT && i+1<cgraph->n_nodes &&
+                        cgraph->nodes[i+1]->op==GGML_OP_MUL_MAT &&
+                        node->src[1]==cgraph->nodes[i+1]->src[1] && node->ne[0]==19968 &&
+                        !ggml_cuda_internal_async_reads(*cuda_ctx,cgraph->nodes[i+1]) &&
+                        (muse_hook::mode(node->src[0])==muse_hook::mode(cgraph->nodes[i+1]->src[0]) ||
+                         muse_hook::fused_38d_enabled()) &&
+                        ggml_can_fuse_subgraph(cgraph,i,{GGML_OP_MUL_MAT,GGML_OP_MUL_MAT},{i,i+1}) &&
+                        muse_hook::run_gate_up(*cuda_ctx,node,cgraph->nodes[i+1],
+                            muse_hook::mode(node->src[0]),muse_hook::mode(cgraph->nodes[i+1]->src[0]),shared_gate)) {
+                        nodes_to_skip=1;
+                    } else if (((joint && cuda_ctx->device == 0) || (joint_turing && cuda_ctx->device == 1)) &&
+                        node->op == GGML_OP_GLU &&
+                        i + 1 < cgraph->n_nodes && cgraph->nodes[i+1]->op == GGML_OP_MUL_MAT &&
+                        cgraph->nodes[i+1]->src[1] == node &&
+                        !ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[i+1]) &&
+                        ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_GLU, GGML_OP_MUL_MAT }, { i+1 }) &&
+                        !muse_native::live(cgraph->nodes[i+1]->src[0]) &&
+                        muse_hook::gated(*cuda_ctx, node, cgraph->nodes[i+1], muse_hook::mode(cgraph->nodes[i+1]->src[0]))) {
+                        nodes_to_skip = 1;
+                    } else if (!muse_hook::mode(node->src[0])) {
+                        extern int muse_next_gate_fuse(ggml_backend_cuda_context &, ggml_cgraph *, int);
+                        const bool protect_38l = node->op == GGML_OP_UNARY && i+2 < cgraph->n_nodes &&
+                            muse38l::tagged(cgraph->nodes[i+2]->src[0]);
+                        if (!protect_38l) nodes_to_skip = muse_next_gate_fuse(*cuda_ctx, cgraph, i);
+                        // Generic fusion may look ahead past the current node
+                        // and interpret a native weight as an ordinary IQ2_S.
+                        if (!protect_38l && !nodes_to_skip && !muse_next_has_native_plan())
+                            nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                    }
+                }
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
                     GGML_ASSERT(!ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[j]));
                 }
 
+#ifdef MUSE_38G_VMM_CAPTURE
+                // A fusion can advance past the end of the entire loop.
+                // Abort a crossing capture here, before replaying it or skipping its close.
+                if (muse_capture && i + nodes_to_skip >= muse_capture->end) {
+                    muse_pool->muse_capture_no_growth = false;
+                    muse_graph::abandon_capture(*muse_capture, cuda_ctx->stream());
+                    muse_capture = nullptr;
+                    i = muse_first - 1;
+                    continue;
+                }
+                if (muse_warmup && i + nodes_to_skip >= muse_warmup->end) {
+                    muse_warmup->capture_failed = true;
+                    muse_warmup->warmed = true;
+                    muse_warmup = nullptr;
+                }
+#endif
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
@@ -2895,6 +3744,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
                }
+#ifdef MUSE_38G_VMM_CAPTURE
+                } catch (const muse_38g_capture_growth &) {
+                    GGML_ASSERT(muse_capture && muse_pool && muse_pool->pool_used == 0);
+                    muse_pool->muse_capture_no_growth = false;
+                    muse_graph::abandon_capture(*muse_capture, cuda_ctx->stream());
+                    muse_capture = nullptr;
+                    i = muse_first - 1;
+                }
+#endif
             }
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
@@ -2921,6 +3779,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     }
 
     if (use_cuda_graph && !cuda_graph_update_required) {
+#ifdef MUSE_38KN_BURST_GRAPH
+        if (muse38kn::enabled(5) || muse38kn::enabled(36)) {
+            auto * control = muse38kn_burst::eligible(*cuda_ctx, cgraph);
+            auto * ingress = control && graph->conditional_burst.capture_ingress
+                ? muse38kn_burst::renewal_ingress(*cuda_ctx, cgraph) : nullptr;
+            if (control && graph->conditional_burst.launch(control, graph->instances.size(), cuda_ctx->stream(), ingress)) {
+                muse38kn_burst::finish(cuda_ctx->stream());
+                return;
+            }
+        }
+#endif
         // the chunks were launched during capture, otherwise launch them here
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
@@ -2949,13 +3818,71 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 }
 #endif // USE_CUDA_GRAPH
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "muse-38j-tree.cuh"
+#endif
+#include "muse-next-graph.cuh"
+#include "muse-next/verify/head-graph.cuh"
+
+// These long-cache operations update host state, enqueue dependent transfers
+// or perform CPU reductions. Keep CUDA graph replay for unaffected subgraphs.
+static bool muse_lc_live_graph(const ggml_cgraph * graph) {
+    static const bool enabled = std::getenv("MUSE_IQ2_1M") && (
+        std::getenv("MUSE_LC_CPU") || std::getenv("MUSE_LC_ASYNC") ||
+        std::getenv("MUSE_LC_RECENT") || std::getenv("MUSE_LC_SPARSE") ||
+        std::getenv("MUSE_LC_VALIDATE"));
+    const bool portable = dense_attention::enabled();
+    static const bool dynamic_pages = [] {
+        const auto on = [](const char * name) {
+            const char * value = std::getenv(name);
+            return value && !std::strcmp(value, "1");
+        };
+        return on("MUSE_38I") && (on("MUSE_38I_PREFILL") || on("MUSE_38I_REUSE") ||
+                                  on("MUSE_38I_TRANSFER") || on("MUSE_38I_DRAFT"));
+    }();
+    const bool compact_tree = muse38j::tree_mask_enabled();
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool scratch = muse38kn::enabled(9) && [] {
+        const char * mode = std::getenv("MUSE_KV_DIRECT");
+        return mode && std::atoi(mode) == 10;
+    }();
+#else
+    constexpr bool scratch = false;
+#endif
+    if (!enabled && !portable && !dynamic_pages && !compact_tree && !scratch) return false;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const auto * op = graph->nodes[i];
+        if (op->op != GGML_OP_FLASH_ATTN_EXT) continue;
+        const auto * k = op->src[1];
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        // These calls may swap per-request page banks, update reuse epochs,
+        // or consume physical row bounds that can change between graph runs.
+        if (compact_tree && ggml_cuda_muse_38j_has_tree_mask(op)) return true;
+        if (dynamic_pages && (ggml_cuda_muse_38i_has_compact_mask(op) ||
+            (portable && k && k->ne[1] > dense_attention::settings().threshold))) return true;
+#endif
+        const auto * q = op->src[0], * v = op->src[2];
+        if (scratch && q && k && v && k->ne[0] == 128 && k->ne[2] == 2 &&
+                k->ne[1] > 65536 && k->ne[1] <= 1048576 && q->ne[2] == 32 &&
+                k->type == v->type && (k->type == GGML_TYPE_Q4_0 || k->type == GGML_TYPE_Q8_0)) return true;
+        if (enabled && k && k->ne[0] == 128 && k->ne[1] > 65536 && k->ne[2] == 2) return true;
+        if (portable && k && k->ne[1] > dense_attention::settings().threshold && op->src[0]->ne[1] <= 8) return true;
+    }
+    return false;
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    if (cuda_ctx->device == 0 && muse_verify::active.head_output) {
+        muse_verify::active.head_output = nullptr;
+        muse_verify::active.head_data = nullptr;
+    }
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
+    bool use_muse_segments          = false;
     const void * graph_key = nullptr;
 
 #ifdef USE_CUDA_GRAPH
@@ -2964,14 +3891,48 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled() && !ggml_cuda_fusion_stats_enabled(cuda_ctx->device)) {
+    // Cross-device event edges are published by the host. Each branch has
+    // its own reusable graph, outside any parent graph or segment capture.
+    const bool tp_graph = muse38l::graph_active(*cuda_ctx, cgraph);
+    const bool live_attention = tp_graph || muse_lc_live_graph(cgraph)
+#ifdef MUSE_38KN_BURST_GRAPH
+        || muse38kn_burst::requires_eager(*cuda_ctx, cgraph)
+#endif
+        ;
+    use_muse_segments = !tp_graph && graph->is_enabled() && live_attention &&
+        (muse38g::enabled("MUSE_38G_GRAPH")
+#ifdef MUSE_38G_VMM_CAPTURE
+         || muse_graph::verification_width(cgraph) != 0
+#endif
+        ) && !muse_38f::audit_enabled() &&
+        !muse_next_graph::flags() && !muse_next_has_native_plan() &&
+        ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_AMPERE_GA10X;
+    if (graph->is_enabled() && !ggml_cuda_fusion_stats_enabled(cuda_ctx->device) && !live_attention) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
-            if (!graph->warmup_complete) {
+            const bool eager_verify = (properties_changed || !graph->warmup_complete) &&
+                muse_verify_capture(cuda_ctx, cgraph);
+            if (eager_verify) {
+                static const bool logged = [] {
+                    GGML_LOG_INFO("Muse CUDA verification capture on shape changes active\n");
+                    return true;
+                }();
+                (void) logged;
+                if (ggml_cuda_graph_debug_enabled()) {
+                    GGML_LOG_DEBUG("Muse CUDA verification graph %zu captured on shape change\n", cgraph->uid);
+                }
+            }
+            if (eager_verify || muse_prompt_capture(cuda_ctx, cgraph)) {
+                // Capture at a shape change. This avoids a direct launch of
+                // thousands of operations before the next card can overlap.
+                use_cuda_graph = true;
+                cuda_graph_update_required = properties_changed || graph->instances.empty() || !graph->warmup_complete;
+                graph->warmup_complete = true;
+            } else if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
                 if (!properties_changed) {
                     graph->warmup_complete = true;
@@ -2999,6 +3960,42 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    if (muse_38f::audit_enabled() && cuda_ctx->device == 0 && (!use_cuda_graph || cuda_graph_update_required)) {
+        bool draft = false;
+        for (int i = 0; i < cgraph->n_nodes && !draft; ++i) {
+            const auto * node = cgraph->nodes[i];
+            if (node->op != GGML_OP_MUL_MAT) continue;
+            const auto * w = node->src[0];
+            draft = (w->ne[0] == 33280 && w->ne[1] == 6656 && !std::strcmp(w->name, "fc.weight")) ||
+                    (w->ne[0] == 6656 && w->ne[1] == 1024 &&
+                     (std::strstr(w->name, ".attn_k.weight") || std::strstr(w->name, ".attn_v.weight")));
+        }
+        muse_38f::audit_draft() = draft;
+        // Inventory the whole graph before fusion so skipped nodes remain visible.
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const auto * node = cgraph->nodes[i];
+            if (node->op == GGML_OP_MUL_MAT && (node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                muse_38f::audit(node->src[0], int(node->ne[1]), "requested");
+            }
+        }
+    }
+
+#if defined(USE_CUDA_GRAPH) && defined(MUSE_38KN_BURST_GRAPH)
+    if (use_cuda_graph && (muse38kn::enabled(5) || muse38kn::enabled(36))) {
+        auto * control = muse38kn_burst::eligible(*cuda_ctx, cgraph);
+        auto * ingress = control && muse38kn_burst::state.active_history
+            ? muse38kn_burst::renewal_ingress(*cuda_ctx, cgraph) : nullptr;
+        if (control && !graph->conditional_burst.failed &&
+                (!graph->conditional_burst.capture_for || (ingress && ingress != graph->conditional_burst.capture_ingress))) {
+            cuda_graph_update_required = true;
+        }
+        if (cuda_graph_update_required) {
+            graph->conditional_burst.clear();
+            graph->conditional_burst.capture_for = control;
+            graph->conditional_burst.capture_ingress = ingress;
+        }
+    }
+#endif
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -3009,7 +4006,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }
 
-    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key, use_muse_segments);
+    if (muse_38f::audit_enabled()) muse_38f::audit_draft() = false;
+    if (cuda_ctx->device == 0) muse_next_verify_observe(*cuda_ctx, cgraph);
 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
@@ -3074,6 +4073,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     GGML_UNUSED(cgraph);
 #endif
 
+    if (muse38l::graph_active(*cuda_ctx, cgraph)) {
+        cuda_ctx->stream_context().reset();
+        return;
+    }
     if (!ggml_cuda_graph_opt_enabled()) {
         return;
     }
@@ -4344,7 +5347,65 @@ static void ggml_backend_cuda_fusion_set_enabled(void * finfo, bool enabled) {
     ggml_cuda_fusion_info_set_enabled((struct ggml_cuda_fusion_info *) finfo, enabled);
 }
 
+#include "muse-compact.cuh"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "muse-branch-copy.cuh"
+static bool ggml_cuda_muse_tree_visibility(ggml_backend_dev_t dev) {
+    if (!dev || !dev->context || !muse38g::enabled("MUSE_38G_MASKFREE")) return false;
+    const int index = static_cast<ggml_backend_cuda_device_context *>(dev->context)->device;
+    return index >= 0 && index < ggml_cuda_info().device_count &&
+        ggml_cuda_info().devices[index].cc == GGML_CUDA_CC_AMPERE_GA10X;
+}
+#endif
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool muse_38j_mask(ggml_backend_dev_t dev) {
+    if (!dev || dev->iface.get_name != ggml_backend_cuda_device_get_name ||
+        dev->reg != ggml_backend_cuda_reg() || !dev->context) return false;
+    const auto * ctx = static_cast<const ggml_backend_cuda_device_context *>(dev->context);
+    return ggml_cuda_muse_38j_mask_supported(ctx->device);
+}
+
+static bool muse_38i_prefill(ggml_backend_dev_t dev) {
+    if (!dev || dev->iface.get_name != ggml_backend_cuda_device_get_name ||
+        dev->reg != ggml_backend_cuda_reg() || !dev->context) return false;
+    const auto * ctx = static_cast<const ggml_backend_cuda_device_context *>(dev->context);
+    return ggml_cuda_muse_38i_prefill_supported(ctx->device);
+}
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (!strcmp(name,"muse_38j_tree_build_v1")) return (void *)muse38j_tree_cuda::build;
+    if (!strcmp(name,"muse_38j_lattice_capture_v1")) return (void *)muse38j_tree_cuda::capture;
+    if (!strcmp(name,"muse_38i_prefill_v1")) return (void *)muse_38i_prefill;
+    if (!strcmp(name,"muse_38j_mask_v1")) return (void *)muse_38j_mask;
+    if (!strcmp(name, "muse_38l_runtime_v1")) return reinterpret_cast<void *>(muse38l::counter);
+    if (!strcmp(name,"muse_38k_mapped_io_v1")) return (void *)muse_38k_mapped_io;
+    if (!strcmp(name,"muse_host_kv_type_v1")) return (void *)muse_cuda_host_kv_type;
+    if (!strcmp(name, muse38kn::selector::buffer_symbol)) return (void *)muse_38kn_selector_type;
+    if (!strcmp(name, "muse_38kn_selector_cached_v1")) return (void *)muse_38kn_selector_cached;
+    if (!strcmp(name,"muse_tree_visibility_v1")) return (void *)ggml_cuda_muse_tree_visibility;
+    if (!strcmp(name,"muse_38g_hidraft_set_request")) return (void *)muse_38g_hidraft_set_request;
+    if (!strcmp(name,"muse_38g_hidraft_evidence")) return (void *)muse_38g_hidraft_evidence;
+    if (!strcmp(name,"dense_attention_phase_v1")) return (void *)dense_attention_phase;
+    if (!strcmp(name,"dense_attention_refresh_v1")) return (void *)dense_attention_refresh;
+    if (!strcmp(name,"dense_attention_verify_v1")) return (void *)dense_attention_verify;
+    if (!strcmp(name,"dense_attention_physical_v1")) return (void *)dense_attention_physical;
+    if (!strcmp(name,"muse_lc_dirty_v2")) return (void *)muse_lc_invalidate;
+    if (!strcmp(name,"muse_lc_terms_v1")) return (void *)muse_lc_set_terms;
+    if (!strcmp(name,"muse_kv_transfer_v1")) return (void *)muse_cuda_kv_transfer;
+    if (!strcmp(name,"muse_branch_move_v1")) return (void *)muse_branch_copy::submit;
+#endif
+    if (!strcmp(name,"muse_compact_submit_v1")) return (void *)muse_compact::submit;
+#if defined(USE_CUDA_GRAPH) && defined(MUSE_38KN_BURST_GRAPH)
+    if (!std::strcmp(name, "muse_38kn_burst_arm_v1")) return reinterpret_cast<void *>(muse38kn_burst::arm_forward);
+    if (!std::strcmp(name, "muse_38kn_burst_reset_v1")) return reinterpret_cast<void *>(muse38kn_burst::reset_round);
+    if (!std::strcmp(name, "muse_38kn_burst_rows_v1")) return reinterpret_cast<void *>(muse38kn_burst::result_rows);
+    if (!std::strcmp(name, muse38kn_burst::save_symbol)) return reinterpret_cast<void *>(muse38kn_burst::save_winners);
+    if (!std::strcmp(name, muse38kn_rounds::symbol)) return reinterpret_cast<void *>(muse38kn_burst::result_rounds);
+#endif
+    if (void * proc = muse_next_verify_proc(name)) return proc;
+    if (void * proc = ggml_cuda_muse38kn_sampling_proc(name)) return proc;
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_fusion_get") == 0) {
         return (void *) ggml_backend_cuda_fusion_get;

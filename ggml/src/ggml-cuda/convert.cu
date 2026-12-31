@@ -3,6 +3,7 @@
 #include "common-fastdiv.cuh"
 #include "common-float.cuh"
 #include "common-math.cuh"
+#include "../muse-fastpp.h" 
 #include "convert.cuh"
 #include "dequantize.cuh"
 
@@ -196,10 +197,19 @@ static __global__ void dequantize_block_iq2_xxs(const void * __restrict__ vx, ds
     dequantize_iq2_xxs(vx, i, yy + i*QK_K, threadIdx.x);
 }
 
-template<typename dst_t>
+template<typename dst_t, bool wide = false>
 static __global__ void dequantize_block_iq2_xs(const void * __restrict__ vx, dst_t * __restrict__ yy) {
     const int64_t i = blockIdx.x;
 
+    if constexpr (wide) {
+        // Adjacent lanes write adjacent eight-element groups. memcpy
+        // avoids type punning the aligned half/bfloat16 storage.
+        alignas(16) dst_t values[8];
+        const int tid = (threadIdx.x % 4)*8 + threadIdx.x/4;
+        dequantize_iq2_xs<dst_t, true>(vx, i, values, tid);
+        memcpy(yy + i*QK_K + 8*threadIdx.x, values, sizeof(values));
+        return;
+    }
     dequantize_iq2_xs(vx, i, yy + i*QK_K, threadIdx.x);
 }
 
@@ -231,10 +241,19 @@ static __global__ void dequantize_block_iq1_s(const void * __restrict__ vx, dst_
     dequantize_iq1_s(vx, i, yy + i*QK_K, threadIdx.x);
 }
 
-template<typename dst_t>
+template<typename dst_t, bool wide = false>
 static __global__ void dequantize_block_iq1_m(const void * __restrict__ vx, dst_t * __restrict__ yy) {
     const int64_t i = blockIdx.x;
 
+    if constexpr (wide) {
+        // Adjacent lanes write adjacent eight-element groups. memcpy
+        // avoids type punning the aligned half/bfloat16 storage.
+        alignas(16) dst_t values[8];
+        const int tid = (threadIdx.x % 4)*8 + threadIdx.x/4;
+        dequantize_iq1_m<dst_t, true>(vx, i, values, tid);
+        memcpy(yy + i*QK_K + 8*threadIdx.x, values, sizeof(values));
+        return;
+    }
     dequantize_iq1_m(vx, i, yy + i*QK_K, threadIdx.x);
 }
 
@@ -365,6 +384,12 @@ static void dequantize_row_iq2_xxs_cuda(const void * vx, dst_t * y, const int64_
 template<typename dst_t>
 static void dequantize_row_iq2_xs_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
+    if constexpr (sizeof(dst_t) == 2) {
+        if ((muse_fastpp_enabled() || (muse_gsq_fastpp() && k >= 256 && k % 256 == 0)) && (uintptr_t(y) & 15u) == 0) {
+            dequantize_block_iq2_xs<dst_t, true><<<nb, 32, 0, stream>>>(vx, y);
+            return;
+        }
+    }
     dequantize_block_iq2_xs<<<nb, 32, 0, stream>>>(vx, y);
 }
 
@@ -402,6 +427,12 @@ static void dequantize_row_iq4_nl_cuda(const void * vx, dst_t * y, const int64_t
 template<typename dst_t>
 static void dequantize_row_iq1_m_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
+    if constexpr (sizeof(dst_t) == 2) {
+        if ((muse_fastpp_enabled() || (muse_gsq_fastpp() && k >= 256 && k % 256 == 0)) && (uintptr_t(y) & 15u) == 0) {
+            dequantize_block_iq1_m<dst_t, true><<<nb, 32, 0, stream>>>(vx, y);
+            return;
+        }
+    }
     dequantize_block_iq1_m<<<nb, 32, 0, stream>>>(vx, y);
 }
 

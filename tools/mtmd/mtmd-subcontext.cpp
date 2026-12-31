@@ -1,4 +1,5 @@
 #include "mtmd-subcontext.h"
+#include "muse-38l-vision.h"
 #include "mtmd-graph.h"
 #include "models/models.h"
 #include "mtmd-audio.h"
@@ -70,7 +71,8 @@ ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device) {
 }
 
 mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
-                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
+                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data,
+                             bool require_gpu) : require_gpu(require_gpu) {
     threadpool = mtmd_threadpool_init(n_threads);
 
     backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
@@ -145,17 +147,42 @@ static uint64_t mtmd_graph_signature(ggml_cgraph * gf) {
     return sig;
 }
 
+bool mtmd_backends::reserve_graph(ggml_cgraph * graph) {
+    if (require_gpu) {
+        if (const auto * unsupported = muse38l_vision::prepare_graph(sched.get(), graph, backend)) {
+            LOG_ERR("Muse 38l vision: unsupported CUDA1 operator %s\n", ggml_op_name(unsupported->op));
+            return false;
+        }
+    }
+    return ggml_backend_sched_reserve(sched.get(), graph);
+}
+
 ggml_cgraph * mtmd_backends::alloc_graph(const std::function<ggml_cgraph * ()> & build) {
     ggml_cgraph * gf = build();
     const uint64_t sig = mtmd_graph_signature(gf);
     if (sig != last_graph_sig) {
-        if (!ggml_backend_sched_reserve(sched.get(), gf)) {
+        if (!reserve_graph(gf)) {
             return nullptr;
         }
         last_graph_sig = sig;
         gf = build();
     }
-    return ggml_backend_sched_alloc_graph(sched.get(), gf) ? gf : nullptr;
+    if (require_gpu) {
+        if (const auto * unsupported = muse38l_vision::prepare_graph(sched.get(), gf, backend)) {
+            LOG_ERR("Muse 38l vision: unsupported CUDA1 operator %s\n", ggml_op_name(unsupported->op));
+            return nullptr;
+        }
+    }
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        return nullptr;
+    }
+    if (require_gpu) {
+        if (const auto * misplaced = muse38l_vision::misplaced_node(sched.get(), gf, backend)) {
+            LOG_ERR("Muse 38l vision: operator %s was placed outside CUDA1\n", ggml_op_name(misplaced->op));
+            return nullptr;
+        }
+    }
+    return gf;
 }
 
 mtmd_backends::~mtmd_backends() {
@@ -265,7 +292,20 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
 void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
     support_info_graph info;
 
-    if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO) {
+    if (backends.require_gpu && flash_attn_type != MTMD_FLASH_ATTN_TYPE_DISABLED) {
+        flash_attn_type = MTMD_FLASH_ATTN_TYPE_ENABLED;
+        ggml_cgraph * graph = mtmd_get_graph_builder(this, batch)->build();
+        const int n_nodes = ggml_graph_n_nodes(graph);
+        for (int i = 0; i < n_nodes; ++i) {
+            const auto * node = ggml_graph_node(graph, i);
+            if (node->op == GGML_OP_FLASH_ATTN_EXT && !ggml_backend_supports_op(backends.backend, node)) {
+                LOG_WRN("%s: flash attention unavailable on CUDA1; using CUDA attention without flash\n", __func__);
+                flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
+                break;
+            }
+        }
+        info = reserve_compute_meta(batch);
+    } else if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO) {
         // try to enable flash attention to see if it's supported
         flash_attn_type = MTMD_FLASH_ATTN_TYPE_ENABLED;
         info = reserve_compute_meta(batch);
@@ -643,7 +683,13 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
             backends.output_size = std::max(backends.output_size, ggml_backend_buft_get_alloc_size(backends.bufts.front(), out));
         }
     }
-    ggml_backend_sched_reserve(backends.sched.get(), gf);
+    if (backends.require_gpu) {
+        if (!backends.reserve_graph(gf)) {
+            throw std::runtime_error("Muse 38l vision: failed to reserve CUDA1 compute buffers");
+        }
+    } else {
+        ggml_backend_sched_reserve(backends.sched.get(), gf);
+    }
     backends.last_graph_sig = 0;
 
     const int n_splits = ggml_backend_sched_get_n_splits(backends.sched.get());
@@ -3308,6 +3354,12 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
+    }
+
+    if (backends.require_gpu && !backends.logged_gpu_graph) {
+        LOG_INF("Muse 38l vision inference graph executed on %s (%d nodes)\n",
+                ggml_backend_name(backends.backend), ggml_graph_n_nodes(gf));
+        backends.logged_gpu_graph = true;
     }
 
     if (model.proj_type == PROJECTOR_TYPE_KOKORO) {

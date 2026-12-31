@@ -3,6 +3,21 @@
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "muse-38i-draft.h"
+#include "../muse-38i-draft-mask.h"
+
+extern "C" void muse_38i_draft_question(llama_context * draft, llama_pos first) {
+    using namespace muse38i::draft;
+    active_hint = {};
+    if (!draft || first < 0 ||
+            llama_model_dflash_variant(llama_get_model(draft)) != LLAMA_DFLASH_VARIANT_DFLASH2 ||
+            llama_n_seq_max(draft) != 1) {
+        return;
+    }
+    if (auto * memory = dynamic_cast<llama_kv_cache_iswa *>(llama_get_memory(draft))) {
+        active_hint = {memory->get_swa(), first};
+    }
+}
 
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 

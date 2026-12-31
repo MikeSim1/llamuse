@@ -1,3 +1,5 @@
+#include "../../ggml/src/muse-38l-tag.h"
+#include "muse-38g.h"
 #include "models.h"
 
 void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
@@ -26,6 +28,13 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
 
+    const int n_split = [] {
+        const char * value = std::getenv("MUSE_38L_TP_LAYERS");
+        if (!value || !*value) return 52;
+        char * end = nullptr;
+        const long n = std::strtol(value, &end, 10);
+        return end && !*end && n >= 0 && n <= 52 ? int(n) : 0;
+    }();
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
 
@@ -52,6 +61,21 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
         layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+
+        // Tag before ggml sizes or initializes the weight buffers. These tags
+        // are never set on the draft model, attention K/V or the vision encoder.
+        if (n_layer == 52 && i < n_split && muse38l::requested("MUSE_38L")) {
+            if (muse38l::requested("MUSE_38L_TP")) {
+                muse38l::mark(layer.ffn_gate);
+                muse38l::mark(layer.ffn_up);
+                muse38l::mark(layer.ffn_down);
+            }
+            if (muse38l::requested("MUSE_38L_ATTN")) {
+                muse38l::mark(layer.wq);
+                muse38l::mark(layer.wqkv_gate);
+                muse38l::mark(layer.wo);
+            }
+        }
     }
 }
 
@@ -93,6 +117,13 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
 
+            // Materialize both projections before the independent Q/K norm-RoPE chains.
+            const bool persist_qk = muse38g::enabled("MUSE_38G_PERSIST") && n_tokens <= 32;
+            if (persist_qk) {
+                ggml_build_forward_expand(gf, Qcur);
+                ggml_build_forward_expand(gf, Kcur);
+            }
+
             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
             // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
@@ -105,6 +136,10 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
             Kcur = build_rope(Kcur, inp_pos, il);
             cb(Kcur, "Kcur_rope", il);
+            if (persist_qk) {
+                ggml_build_forward_expand(gf, Qcur);
+                ggml_build_forward_expand(gf, Kcur);
+            }
 
             // SDPA. wo is deferred; the gate goes between attn_out and o_proj.
             cur = build_attn(inp_attn,

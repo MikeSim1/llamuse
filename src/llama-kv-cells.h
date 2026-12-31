@@ -88,6 +88,7 @@ public:
         has_shift = false;
 
         used.clear();
+        seq_zero_nonidentity = 0;
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
@@ -384,6 +385,29 @@ public:
         return seq[i].test(seq_id);
     }
 
+    // Sequence 0 may use a causal physical-row limit when its entire
+    // prefix occupies cells [0, end) and each cell's position equals its ID.
+    bool seq_zero_is_identity_prefix(uint32_t end) const {
+        return seq_zero_nonidentity == 0 && seq_pos[0].size() == end &&
+                (end == 0 || (end <= size() && seq_pos[0].rbegin()->second == end - 1));
+    }
+
+    // The given suffix cells account for every departure from row == position.
+    bool seq_zero_has_identity_history(uint32_t end, const uint32_t * slots, uint32_t width) const {
+        if (end > size() || width > size() - end || seq_pos[0].size() != end + width) return false;
+        uint32_t moved = 0;
+        auto it = seq_pos[0].rbegin();
+        for (uint32_t remaining = width; remaining > 0; --remaining, ++it) {
+            const uint32_t node = remaining - 1;
+            const uint32_t row = slots[node];
+            if (row < end || row >= size() || it->first != static_cast<llama_pos>(end + node) ||
+                    it->second != row) return false;
+            moved += row != end + node;
+        }
+        if (it != seq_pos[0].rend() && it->first >= static_cast<llama_pos>(end)) return false;
+        return moved == seq_zero_nonidentity;
+    }
+
     // the (pos, cell) pairs of sequence seq_id, ordered by position
     const std::set<std::pair<llama_pos, uint32_t>> & seq_pos_get(llama_seq_id seq_id) const {
         assert(seq_id >= 0);
@@ -650,6 +674,7 @@ public:
 
 private:
     bool has_shift = false;
+    uint32_t seq_zero_nonidentity = 0;
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)
     std::set<uint32_t> used;
@@ -700,11 +725,19 @@ private:
         assert(n == 1);
         GGML_UNUSED(n);
 
+        if (s == 0 && pos[i] != static_cast<llama_pos>(i)) {
+            assert(seq_zero_nonidentity > 0);
+            --seq_zero_nonidentity;
+        }
+
         seq_bits[s][i/64] &= ~(1ull << (i%64));
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
         seq_pos[s].insert({ pos[i], i });
+        if (s == 0 && pos[i] != static_cast<llama_pos>(i)) {
+            ++seq_zero_nonidentity;
+        }
 
         if (seq_bits[s].empty()) {
             seq_bits[s].assign((pos.size() + 63)/64, 0);

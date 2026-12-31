@@ -4,16 +4,19 @@
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
+#include "muse-hidraft-pages.h"
 
 #include <memory>
 #include <set>
 #include <unordered_map>
 #include <vector>
+#include <memory>
 
 struct llama_cparams;
 struct llama_hparams;
 struct llama_model;
 struct llama_context;
+namespace muse_verify { struct commit_cache; }
 
 //
 // llama_kv_cache
@@ -148,6 +151,24 @@ public:
 
     void clear(bool data) override;
 
+    bool muse_branch_device_layout(const int64_t * slots, int width, llama_pos start, muse_verify::commit_cache & out) const;
+    bool muse_branch_copy(const int64_t * slots, const int * path, int count, llama_pos start, bool check_only,
+                          ggml_backend_t async_backend, bool verify_async, bool & queued);
+    void muse_select_cache(uint32_t n_kv);
+    bool muse38kn_resident_prefill(const slot_info & slots) const;
+    bool muse38kn_relabel(llama_kv_cache & swa, llama_pos first, int count,
+                          const llama_token * before, const llama_token * after);
+    void muse_lc_dirty(int first, int count) const;
+    void muse38j_anchor(const slot_info & slots, const llama_ubatch & batch) const;
+    void muse_lc_match(int first, int nq, int width);
+    bool hidraft_available() const { return bool(hidraft_rows); }
+    void hidraft_disable();
+    void hidraft_archive(llama_context * ctx, llama_seq_id seq, llama_pos first, llama_pos end);
+    bool hidraft_stage(llama_context * ctx, llama_seq_id seq, llama_pos anchor, const llama_pos * pages, int count,
+                      uint64_t request, bool prefetch = false);
+    void hidraft_unstage();
+    int hidraft_evidence(llama_seq_id seq, llama_pos anchor, llama_pos * pages, int count) const;
+    void hidraft_set_request(uint64_t request) const;
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
@@ -179,6 +200,9 @@ public:
 
     bool get_has_shift() const;
 
+    bool muse38j_second_begin(llama_pos anchor, uint32_t n_tokens, llama_pos pipeline_base = -1);
+    void muse38j_second_end();
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
@@ -201,6 +225,9 @@ public:
             slot_info_vec_t * sinfos_out,
       const slot_info_vec_t * sinfos_in);
 
+    void state_validate_text_sequence(llama_io_read_i & io, llama_seq_id seq_id,
+            uint32_t position_limit, uint32_t n_vocab) const;
+
     // undo a state_read() of seq_id (-1 for the whole cache) that another memory module failed to complete
     void state_clear(llama_seq_id seq_id);
 
@@ -208,7 +235,8 @@ public:
     // graph_build API
     //
 
-    uint32_t get_n_kv(const slot_info & sinfo) const;
+    uint32_t get_n_kv(const slot_info & sinfo, uint32_t prefill = 0,
+            const llama_ubatch * ubatch = nullptr) const;
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
@@ -227,8 +255,8 @@ public:
     ggml_tensor * get_v_scale(int32_t il) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
-    ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
-    ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
+    ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo, uint32_t n_kv=0) const;
+    ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo, uint32_t n_kv=0) const;
 
     //
     // preparation API
@@ -264,6 +292,11 @@ public:
     void set_input_k_shift(ggml_tensor * dst) const;
 
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    bool muse_tree_resident(uint32_t il, uint32_t n_kv, ggml_backend_dev_t dev) const;
+    bool muse38i_identity_prefix(uint32_t end) const;
+    bool muse38j_tree_mask(int32_t * desc, const llama_ubatch & batch, const slot_info & slots, uint32_t n_kv) const;
+    bool muse38j_tree_mapped(uint32_t il, uint32_t n_kv) const;
+    void set_input_muse_visibility(ggml_tensor * dst, const llama_ubatch * batch, int cache) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
@@ -310,7 +343,66 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+        ggml_tensor * short_k = nullptr;
+        ggml_tensor * short_v = nullptr;
+
+        ggml_tensor * key(bool gpu) const { return gpu ? short_k : k; }
+        ggml_tensor * val(bool gpu) const { return gpu ? short_v : v; }
     };
+
+    // Only one copy is authoritative. Graph construction selects storage
+    // by its actual padded attention width, including during reservation.
+    uint32_t muse_short_rows = 0;
+    bool muse_short_active = false;
+    bool muse_short_view(uint32_t n_kv) const { return n_kv && n_kv <= muse_short_rows; }
+    using transfer_fn = void (*)(ggml_tensor * const *, ggml_tensor * const *, size_t, bool);
+    transfer_fn muse_transfer = nullptr;
+    using muse_lc_dirty_fn = void (*)(const void *, int, int, const void *);
+    muse_lc_dirty_fn muse_lc_notify = nullptr;
+    using muse38j_physical_fn = void (*)(int32_t, int32_t, int32_t);
+    muse38j_physical_fn muse38j_physical = nullptr;
+    using muse_lc_terms_fn = void (*)(const void *, const int32_t *, int);
+    muse_lc_terms_fn muse_lc_upload = nullptr;
+    std::shared_ptr<struct muse_term_pages> muse_lc_terms;
+    int muse_lc_limit = 0;
+
+    // Additional physical rows for temporary draft attention, outside the SWA ring.
+    uint32_t hidraft_floor = 0;
+
+    // Serial second-pass transaction. Regular cache allocations never use these rows.
+    uint32_t muse38j_second_floor = 0;
+    bool muse38j_second_active = false;
+    uint32_t muse38j_second_head = 0;
+    llama_pos muse38j_second_anchor = -1;
+    std::array<llama_pos, muse_hidraft::stage_rows> hidraft_staged{};
+    int hidraft_count = 0;
+    int hidraft_pending = 0;
+    llama_pos hidraft_anchor = -1;
+    uint64_t hidraft_request = 0;
+    std::unique_ptr<muse_hidraft::archive> hidraft_rows;
+    ggml_backend_buffer_ptr hidraft_host;
+    ggml_backend_event_ptr hidraft_upload;
+    bool hidraft_upload_attempted = false;
+    bool hidraft_upload_recorded = false;
+    struct hidraft_download_slot {
+        ggml_backend_buffer_ptr host;
+        ggml_backend_event_ptr done;
+        std::vector<llama_pos> positions;
+        bool attempted = false;
+    };
+    std::array<hidraft_download_slot, 2> hidraft_downloads;
+    unsigned hidraft_next_download = 0;
+    ggml_backend_t hidraft_backend(llama_context * ctx) const;
+    void hidraft_finish_download(hidraft_download_slot & slot, bool publish);
+    void hidraft_publish(const llama_pos * positions, size_t count, const uint8_t * bytes);
+    void hidraft_activate(int rows);
+    void hidraft_wait_upload();
+    void hidraft_reset();
+    using hidraft_evidence_fn = int (*)(const void *, int32_t *, int);
+    hidraft_evidence_fn hidraft_read_evidence = nullptr;
+    using hidraft_request_fn = void (*)(uint64_t);
+    hidraft_request_fn hidraft_write_request = nullptr;
+    bool seq_rm_impl(llama_seq_id seq_id, llama_pos p0, llama_pos p1, bool evict_swa);
 
     bool v_trans = true;  // the value tensor is transposed
 
@@ -411,7 +503,8 @@ private:
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
-    bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
+    bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,
+            const slot_info & sinfo, bool contiguous_only = false) const;
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
 };
@@ -494,6 +587,15 @@ public:
 
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    bool muse_tree_resident(uint32_t il, ggml_backend_dev_t dev) const;
+    bool plan_muse38i_prefill();
+    bool muse38kn_resident_prefill() const;
+    bool muse38j_tree_mapped(uint32_t il) const;
+    bool muse38j_tree_mask(int32_t * desc, const llama_ubatch & batch) const;
+    void set_input_muse38j_tree_mask(ggml_tensor * dst, const llama_ubatch & batch) const;
+    bool muse38i_prefill() const { return muse38i_prefill_planned; }
+    void set_input_muse38i_prefill(ggml_tensor * dst, const llama_ubatch & ubatch) const;
+    void set_input_muse_visibility(ggml_tensor * dst, const llama_ubatch * batch, int cache) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;
@@ -524,6 +626,7 @@ private:
     size_t i_cur = 0;
 
     slot_info_vec_t sinfos;
+    bool muse38i_prefill_planned = false;
 
     std::vector<llama_ubatch> ubatches;
 

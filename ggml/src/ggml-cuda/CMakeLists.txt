@@ -129,6 +129,12 @@ if (CUDAToolkit_FOUND)
                              ${GGML_SOURCES_CUDA}
                             )
 
+    target_sources(ggml-cuda PRIVATE muse-weights.cpp)
+    if (MSVC)
+        set_source_files_properties(muse-weights.cpp PROPERTIES COMPILE_OPTIONS "/openmp;/arch:AVX2")
+    elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+        set_source_files_properties(muse-weights.cpp PROPERTIES COMPILE_OPTIONS "-fopenmp;-mavx2")
+    endif()
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
 
     if (GGML_CUDA_GRAPHS)

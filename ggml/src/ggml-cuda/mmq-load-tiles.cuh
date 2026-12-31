@@ -150,7 +150,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_q2_0 * bxi = (const block_q2_0 *) x + kbx0 + i*stride + kbx;
+        const block_q2_0 * bxi = muse38kn_mmq_block<block_q2_0, 4>(x, kbx0 + kbx, i, stride);
         const int16_t    * qxi = (const int16_t *) bxi->qs + kqsx * 4;
 
         const int dst_offset = kbx*(scale_entries_per_block*QI8_0) + kqsx*QI8_0;
@@ -190,7 +190,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_q2_0 * bxi = (const block_q2_0 *) x + kbx0 + i*stride + scale_block;
+        const block_q2_0 * bxi = muse38kn_mmq_block<block_q2_0, 4>(x, kbx0 + scale_block, i, stride);
 
         constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
         x_df[i*sram_stride + ksx + (staggered ? (i/8)%4 : 0)] = bxi->d;
@@ -525,7 +525,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_q2_K * bxi = (const block_q2_K *) x + kbx0 + i*stride;
+        const block_q2_K * bxi = muse38kn_mmq_block<block_q2_K>(x, kbx0, i, stride);
 
         const int x_ql_0 = get_int_b2(bxi->qs, kqsx);
         const int sc_m   = bxi->scales[kqsx];
@@ -616,7 +616,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 i = min(i, i_max);
             }
 
-            const block_q3_K * bxi = (const block_q3_K *) x + kbx0 + i*stride;
+            const block_q3_K * bxi = muse38kn_mmq_block<block_q3_K>(x, kbx0, i, stride);
 
             const int x_ql_0 = get_int_b2(bxi->qs,    kqsx);
             const int x_qh_0 = get_int_b2(bxi->hmask, kqsx % (QI3_K/2)) >> (4 * (kqsx / (QI3_K/2)));
@@ -689,7 +689,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 i = min(i, i_max);
             }
 
-            const block_q3_K * bxi = (const block_q3_K *) x + kbx0 + i*stride;
+            const block_q3_K * bxi = muse38kn_mmq_block<block_q3_K>(x, kbx0, i, stride);
 
             const int x_ql_0 = get_int_b2(bxi->qs,    kqsx);
             const int x_qh_0 = get_int_b2(bxi->hmask, kqsx % (QI3_K/2)) >> (4 * (kqsx / (QI3_K/2)));
@@ -716,7 +716,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 i = min(i, i_max);
             }
 
-            const block_q3_K * bxi = (const block_q3_K *) x + kbx0 + i*stride;
+            const block_q3_K * bxi = muse38kn_mmq_block<block_q3_K>(x, kbx0, i, stride);
 
             const int ksc = threadIdx.x % 4;
 
@@ -1000,7 +1000,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_iq1_s * bxi = (const block_iq1_s *) x + kbx0 + i*stride;
+        const block_iq1_s * bxi = muse38kn_mmq_block<block_iq1_s>(x, kbx0, i, stride);
 
         const int       qs_packed = get_int_b2(bxi->qs, kqsx);
         const uint8_t * qs        = (const uint8_t *) &qs_packed;
@@ -1050,7 +1050,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_iq2_xxs * bxi = (const block_iq2_xxs *) x + kbx0 + i*stride;
+        const block_iq2_xxs * bxi = muse38kn_mmq_block<block_iq2_xxs>(x, kbx0, i, stride);
 
         const int q2 = get_int_b2(bxi->qs, 2*kqsx+0);
         const uint8_t * aux8 = (const uint8_t *) &q2;
@@ -1112,7 +1112,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_iq2_xs * bxi = (const block_iq2_xs *) x + kbx0 + i*stride;
+        const block_iq2_xs * bxi = muse38kn_mmq_block<block_iq2_xs>(x, kbx0, i, stride);
 
         const int ls        = bxi->scales[kqsx];
         const int s0        = 2*(ls & 0x0F) + 1;
@@ -1421,7 +1421,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
             i = min(i, i_max);
         }
 
-        const block_iq4_xs * bxi = ggml_cuda_mmq_x_row<block_iq4_xs, has_fusion>(x, x_gate, kbx0, i, stride);
+        const block_iq4_xs * bxi = stride < 0 ? muse38kn_mmq_block<block_iq4_xs>(x, kbx0, i, stride) : ggml_cuda_mmq_x_row<block_iq4_xs, has_fusion>(x, x_gate, kbx0, i, stride);
 
         const int aux_q4 = get_int_b4(bxi->qs, kqsx);
         const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
@@ -1440,7 +1440,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
             i = min(i, i_max);
         }
 
-        const block_iq4_xs * bxi = ggml_cuda_mmq_x_row<block_iq4_xs, has_fusion>(x, x_gate, kbx0, i, stride);
+        const block_iq4_xs * bxi = stride < 0 ? muse38kn_mmq_block<block_iq4_xs>(x, kbx0, i, stride) : ggml_cuda_mmq_x_row<block_iq4_xs, has_fusion>(x, x_gate, kbx0, i, stride);
 
         const float d = __half2float(bxi->d);
 

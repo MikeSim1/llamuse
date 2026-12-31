@@ -11,6 +11,12 @@
 #include "mmvq.cuh"
 #include "mm-small-k.cuh"
 #include "mm-small-m.cuh"
+#include "muse-next-interface.cuh"
+#include "muse-hook.cuh"
+#include "muse-38kn-weight-transfer.cuh"
+#include "muse-38f-dispatch.cuh"
+#include "muse-38f-iq1m-direct.cuh"
+#include "muse-38f-prefill-iq1m.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -114,6 +120,18 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     cudaStream_t main_stream = ctx.stream();
     cublasHandle_t cublas_h = ctx.cublas_handle();
 
+    if constexpr (compute_type == GGML_TYPE_F16) {
+        if (src0->type == GGML_TYPE_IQ1_M && ne11 > 8 &&
+            muse_38f::canonical(ctx, src0, src1, dst)) {
+            const bool prefill = muse_38f::prefill_width(int(ne11));
+            if (prefill ? muse_38f::iq1m_prefill::run(ctx, cublas_h, src0, src1, dst)
+                        : muse_38f::iq1m_direct::run(ctx, cublas_h, src0, src1, dst)) {
+                muse_38f::audit(src0, int(ne11), prefill ? "prefill-iq1m" : "iq1m-mma");
+                return;
+            }
+        }
+    }
+
     const size_t src0_ts = ggml_type_size(src0->type);
     GGML_ASSERT(nb00 == src0_ts);
     int64_t s01 = nb01 / src0_ts;
@@ -143,7 +161,15 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         if (ggml_is_contiguously_allocated(src0)) {
             const auto convert_func = traits::convert(src0->type);
             GGML_ASSERT(convert_func != nullptr);
-            convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
+            const bool native_iq1m = src0->type == GGML_TYPE_IQ1_M && muse38kn_weight::live(src0);
+            if (native_iq1m || (src0->type == GGML_TYPE_IQ1_M && ne11 > 8 && muse_38f::canonical(ctx, src0, src1, dst))) {
+                const int stride = native_iq1m ? int(src0->ne[0])/QK_K : 0;
+                muse_38f::convert_iq1m_wide(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream, stride);
+                CUDA_CHECK(cudaGetLastError());
+                muse_38f::audit(src0, int(ne11), "iq1m-cublas");
+            } else {
+                convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
+            }
             const size_t src0_bs = ggml_blck_size(src0->type);
             s01 *= src0_bs;
             s02 *= src0_bs;
@@ -496,6 +522,48 @@ static bool ggml_cuda_mmf_can_read(const ggml_tensor * src0, const ggml_tensor *
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (muse38kn_weight::live(src0)) {
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (muse38kn_weight::mmq_eligible(src0, src1, dst)) {
+            static const int mm_mode = getenv("MUSE_GEMM0") ? atoi(getenv("MUSE_GEMM0")) : 0;
+            const bool few = !(mm_mode & 1) && ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
+            const bool mmq = src0->type != GGML_TYPE_IQ1_M && ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], 0);
+            const bool forced = src1->ne[1] >= 2 && (mm_mode & 2) && mmq;
+            if (few) {
+                ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, nullptr);
+                return false;
+            }
+            if (!forced && ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1])) {
+                ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, nullptr);
+                return false;
+            }
+            if (mmq) {
+                ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+                return false;
+            }
+            if (src0->type == GGML_TYPE_IQ1_M) {
+                ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+                return false;
+            }
+        }
+        ggml_cuda_pool_alloc<uint32_t> weight(ctx.pool(), ggml_nbytes(src0)/sizeof(uint32_t));
+        muse38kn_weight::unpack(src0, weight.get(), ctx.stream());
+        ggml_tensor logical = *src0;
+        ggml_tensor result = *dst;
+        logical.extra = nullptr;
+        logical.data = weight.get();
+        result.src[0] = &logical;
+        return ggml_cuda_mul_mat(ctx, &logical, src1, &result);
+    }
+    if (muse_native::live(src0)) {
+        muse_native::run(ctx, src0, src1, dst);
+        return false;
+    }
+    if (int m = muse_hook::mode(src0)) {
+        muse_hook::run(ctx, src0, src1, dst, m);
+        return false;
+    }
+
     GGML_TENSOR_BINARY_OP_LOCALS
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
@@ -544,7 +612,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
-    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
+    static const int mm0 = getenv("MUSE_GEMM0") ? atoi(getenv("MUSE_GEMM0")) : 0;
+    static const int mm1 = getenv("MUSE_GEMM1") ? atoi(getenv("MUSE_GEMM1")) : 0;
+    const int mm_mode = ctx.device == 0 ? mm0 : mm1;
+    const bool use_mmq_few = !(mm_mode & 1) && ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
+    const bool force_mmq = ne11 >= 2 && (((mm_mode & 2) != 0) || ((mm_mode & 4) != 0 && (src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ2_S))) && ggml_cuda_should_use_mmq(src0->type, cc, ne11, 0);
 
     if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
@@ -577,7 +649,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
-    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+    if (!force_mmq && !use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;

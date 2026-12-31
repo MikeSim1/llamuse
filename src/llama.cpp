@@ -8,6 +8,8 @@
 #include "llama-mmap.h"
 #include "llama-vocab.h"
 #include "llama-model-loader.h"
+#include "muse-38kn-slot-file.h"
+#include "muse-38kn-slot-api.h"
 #include "llama-model-saver.h"
 #include "llama-model.h"
 
@@ -365,9 +367,34 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
             return {0, model_ptr.release()};
         }
 
+#if defined(_WIN32)
+        const bool shared_snapshot = muse38kn_slot::available() && !fname.empty() && !metadata && !file &&
+                !params.no_alloc && !set_tensor_data &&
+                (!params.kv_overrides || !params.kv_overrides[0].key[0]) && !ml.files.empty() &&
+                ml.files.size() * 5 + 16 <= muse38kn_slot::max_identity_words;
+        const auto file_identity = [&] {
+            muse38kn_slot::identity result;
+            if (shared_snapshot) {
+                for (const auto & part : ml.files) {
+                    const auto stamp = muse38kn_slot::identify_fd(part->file_id());
+                    if (!stamp.index || stamp.length == 0) {
+                        return muse38kn_slot::identity{};
+                    }
+                    result.insert(result.end(), {stamp.volume, stamp.index, stamp.length, stamp.modified, stamp.created});
+                }
+            }
+            return result;
+        };
+        auto snapshot_model = file_identity();
+#endif
         if (!model->load_tensors(ml)) {
             return {-2, nullptr};
         }
+#if defined(_WIN32)
+        if (!snapshot_model.empty() && snapshot_model == file_identity()) {
+            model->muse_shared_snapshot_model = std::move(snapshot_model);
+        }
+#endif
 
         return {0, model_ptr.release()};
     } catch (const std::exception & err) {
@@ -441,6 +468,22 @@ static struct llama_model * llama_model_load_from_file_impl(
     }
 
     return model;
+}
+
+extern "C" LLAMA_API size_t muse_38kn_slot_model_identity(
+        const llama_model * model, uint64_t * destination, size_t capacity) {
+    if (!model) {
+        return 0;
+    }
+    const auto & words = model->muse_shared_snapshot_model;
+    if (!destination) {
+        return words.size();
+    }
+    if (capacity < words.size()) {
+        return 0;
+    }
+    std::copy(words.begin(), words.end(), destination);
+    return words.size();
 }
 
 struct llama_model * llama_model_init_from_user(

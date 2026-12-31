@@ -1,4 +1,9 @@
 #include "llama-graph.h"
+#include "muse-branch-map.h"
+#include "muse-group-paths.h"
+#include "muse-38g.h"
+#include "../ggml/src/muse-38i-mask.h"
+#include "../ggml/src/muse-38j-mask.h"
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -265,6 +270,10 @@ bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
 }
 
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
+    if (muse_branches.owner) {
+        muse_branches.set_positions(ubatch, pos, n_pos_per_embd);
+        return;
+    }
     if (ubatch->pos && pos) {
         const int64_t n_tokens = ubatch->n_tokens;
 
@@ -911,6 +920,15 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn);
+    if (muse_branches.owner) {
+        GGML_ASSERT(!self_attn_mask.rows && !self_attn_mask_swa.rows);
+        if (self_attn_mask.raw) {
+            muse_branches.set_mask(ubatch, 0, self_k_idxs, self_attn_mask.raw);
+        }
+        if (self_attn_mask_swa.raw) {
+            muse_branches.set_mask(ubatch, 1, self_k_idxs_swa, self_attn_mask_swa.raw);
+        }
+    }
 }
 
 bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
@@ -942,6 +960,215 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
     return res;
 }
+
+// An optional one-op attention layout for a temporary Muse tree. Mapping
+// tensors stay the same shape as the tree topology and path count change.
+static bool muse_cuda_tree_batch(const llama_ubatch & batch, const llama_cparams & cparams) {
+    return muse_branches.owner && cparams.flash_attn && cparams.causal_attn &&
+        !cparams.fused_kv_rows && batch.n_tokens == uint32_t(muse_branches.width) && batch.n_seqs_unq == 1;
+}
+
+static bool muse_cuda_group_batch(const llama_ubatch & batch, const llama_cparams & cparams) {
+    static const bool enabled = std::getenv("MUSE_BRANCH_GROUP_ATTN") != nullptr;
+    return enabled && muse_cuda_tree_batch(batch, cparams) && (batch.n_tokens == 8 || batch.n_tokens == 16);
+}
+
+static bool muse_cuda_compact_visibility(const llama_model & model, const llama_ubatch & batch,
+                                         const llama_cparams & cparams, const llama_kv_cache_context & memory,
+                                         bool swa) {
+    if (model.arch != LLM_ARCH_MUSE_GLIMMER || !muse_cuda_tree_batch(batch, cparams) || cparams.training ||
+            (batch.n_tokens != 8 && batch.n_tokens != 16 && batch.n_tokens != 24 && batch.n_tokens != 32) ||
+            model.hparams.f_max_alibi_bias != 0 || model.hparams.n_pos_per_embd() != 1 ||
+            model.hparams.swa_type != LLAMA_SWA_TYPE_STANDARD) {
+        return false;
+    }
+    // Check the CUDA tree descriptor's shape before omitting its dense mask.
+    const auto keys = memory.get_n_kv();
+    if (keys == 0 || keys > 1048576 || keys % 256 != 0) return false;
+    using check_device_fn = bool (*)(ggml_backend_dev_t);
+    bool has_layers = false;
+    for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+        if (model.hparams.is_swa(il) != swa) continue;
+        has_layers = true;
+        if (model.hparams.n_head(il) != 32 || model.hparams.n_head_kv(il) != 2 ||
+                model.hparams.n_embd_head_k(il) != 128 || model.hparams.n_embd_head_v(il) != 128) {
+            return false;
+        }
+        auto * dev = model.dev_layer(il);
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+                !memory.muse_tree_resident(il, dev)) {
+            return false;
+        }
+        auto * reg = ggml_backend_dev_backend_reg(dev);
+        if (!reg) return false;
+        auto * check = reinterpret_cast<check_device_fn>(ggml_backend_reg_get_proc_address(reg, "muse_tree_visibility_v1"));
+        if (!check || !check(dev)) return false;
+    }
+    return has_layers;
+}
+
+static bool muse_cuda_mapped_tree_mask(const llama_model & model, const llama_ubatch & batch,
+                                       const llama_cparams & cparams, const llama_kv_cache_context & memory) {
+    if (!muse38j::tree_mask_enabled() || model.arch != LLM_ARCH_MUSE_GLIMMER ||
+            !muse_cuda_tree_batch(batch, cparams) || cparams.training ||
+            (batch.n_tokens != 8 && batch.n_tokens != 16)) return false;
+
+    const auto keys = memory.get_n_kv();
+    if (keys <= 65536 || keys > muse38i::max_context || keys % 256 != 0) return false;
+    using check_device_fn = bool (*)(ggml_backend_dev_t);
+    bool has_layers = false;
+    for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+        if (model.hparams.is_swa(il)) continue;
+        has_layers = true;
+        if (model.hparams.n_head(il) != 32 || model.hparams.n_head_kv(il) != 2 ||
+                model.hparams.n_embd_head_k(il) != 128 || model.hparams.n_embd_head_v(il) != 128 ||
+                !memory.muse38j_tree_mapped(il)) return false;
+        auto * dev = model.dev_layer(il);
+        auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto * check = reg ? reinterpret_cast<check_device_fn>(
+                ggml_backend_reg_get_proc_address(reg, "muse_38j_mask_v1")) : nullptr;
+        if (!check || !check(dev)) return false;
+    }
+    int32_t desc[muse38j::tree_mask_words(16)];
+    if (!has_layers || !memory.muse38j_tree_mask(desc, batch)) {
+        if (has_layers && muse38j::validate_tree_mask()) {
+            static thread_local bool reported = false;
+            if (!reported) {
+                LLAMA_LOG_INFO("Muse 38j verification retained ordinary mask for non-prefix KV layout nq=%u nkv=%u\n",
+                        batch.n_tokens, keys);
+                reported = true;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+struct muse_cuda_group_input final : public llm_graph_input_attn_kv_iswa {
+    using llm_graph_input_attn_kv_iswa::llm_graph_input_attn_kv_iswa;
+
+    ggml_tensor * query_groups = nullptr;
+    ggml_tensor * group_keys[2] = {};
+    ggml_tensor * group_changes[2] = {};
+    ggml_tensor * local_bounds[2] = {};
+    ggml_tensor * visibility[2] = {};
+    ggml_tensor * compact_prefill = nullptr;
+    ggml_tensor * compact_tree_mask = nullptr;
+    uint32_t compact_tree_keys = 0;
+    uint32_t compact_prefill_n_kv = 0;
+    int local_math_flags = 0;
+    uint32_t visibility_width = 0;
+    bool tree_batch = false;
+
+    bool can_reuse(const llm_graph_params & params) override {
+        if (tree_batch != muse_cuda_tree_batch(params.ubatch, params.cparams) ||
+                (query_groups && !muse_cuda_group_batch(params.ubatch, params.cparams))) {
+            return false;
+        }
+        const auto * cur = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
+        if ((compact_prefill != nullptr) != cur->get_base()->muse38i_prefill() ||
+                (compact_prefill && (compact_prefill_n_kv != cur->get_base()->get_n_kv() ||
+                                    compact_prefill->ne[0] != params.ubatch.n_tokens))) {
+            return false;
+        }
+        if ((compact_tree_mask != nullptr) != muse_cuda_mapped_tree_mask(
+                    *params.model, params.ubatch, params.cparams, *cur->get_base()) ||
+                (compact_tree_mask && compact_tree_keys != cur->get_base()->get_n_kv())) {
+            return false;
+        }
+        if (visibility_width && (!muse_cuda_tree_batch(params.ubatch, params.cparams) ||
+                                 visibility_width != params.ubatch.n_tokens)) {
+            return false;
+        }
+        if ((visibility[0] && visibility[0]->ne[0] != cur->get_base()->get_n_kv() + 2) ||
+                (visibility[1] && visibility[1]->ne[0] != cur->get_swa()->get_n_kv() + 2)) {
+            return false;
+        }
+        return llm_graph_input_attn_kv_iswa::can_reuse(params);
+    }
+
+    void set_input(const llama_ubatch * batch) override {
+        llm_graph_input_attn_kv_iswa::set_input(batch);
+        if (compact_prefill) {
+            mctx->get_base()->set_input_muse38i_prefill(compact_prefill, *batch);
+        }
+        if (compact_tree_mask) {
+            muse_branches.set_slots(batch, 0, self_k_idxs, compact_tree_keys);
+            mctx->get_base()->set_input_muse38j_tree_mask(compact_tree_mask, *batch);
+        }
+        for (int cache = 0; cache < 2; ++cache) {
+            auto * bits = visibility[cache];
+            if (!bits) continue;
+            const auto * memory = cache ? mctx->get_swa() : mctx->get_base();
+            muse_branches.set_slots(batch, cache, cache ? self_k_idxs_swa : self_k_idxs, bits->ne[0] - 2);
+            memory->set_input_muse_visibility(bits, batch, cache);
+            const int32_t identity_bounds[2] = {static_cast<int32_t>(bits->ne[0] - 2), 0};
+            ggml_backend_tensor_set(bits, identity_bounds, 0, sizeof(identity_bounds));
+        }
+        if (!query_groups) {
+            return;
+        }
+        GGML_ASSERT(muse_cuda_group_batch(*batch, cparams) &&
+                ggml_backend_buffer_is_host(query_groups->buffer));
+        const int width = muse_branches.width;
+        const int capacity = width/2;
+        const auto paths = muse_plan_group_paths(muse_branches.parent, width);
+        GGML_ASSERT(paths && paths.count <= capacity);
+        ggml_backend_tensor_set(query_groups, paths.query_group, 0, width*sizeof(int32_t));
+        for (int cache = 0; cache < 2; ++cache) {
+            const auto * original = cache ? self_attn_mask_swa.raw : self_attn_mask.raw;
+            // The original causal tree mask already uses physical K/V row order.
+            if (!group_keys[cache]) continue;
+            auto * bits = visibility[cache];
+            const int keys = static_cast<int>(group_keys[cache]->ne[0]);
+            auto * masks = original ? static_cast<ggml_fp16_t *>(original->data) : nullptr;
+            const bool compact = group_changes[cache] != nullptr;
+            auto * input = compact ? group_changes[cache] : group_keys[cache];
+            GGML_ASSERT((bits || ggml_backend_buffer_is_host(original->buffer)) &&
+                    ggml_backend_buffer_is_host(input->buffer));
+            auto * maps = static_cast<int32_t *>(input->data);
+            const auto * slots = muse_branches.slots[cache];
+            int32_t range[] = { keys, 0 };
+            for (int group = 0; group < capacity; ++group) {
+                auto * map = maps + group*(compact ? 2*width : keys);
+                if (!compact) std::iota(map, map + keys, 0);
+                for (int d = 0; d < width; ++d) {
+                    const auto physical = static_cast<int32_t>(slots[paths.maps[group][d]]);
+                    if (compact) {
+                        map[d] = static_cast<int32_t>(slots[d]);
+                        map[width+d] = physical;
+                    } else {
+                        map[slots[d]] = physical;
+                    }
+                    if ((local_bounds[cache] || bits) && paths.maps[group][d] != d) {
+                        range[0] = std::min(range[0], static_cast<int32_t>(slots[d]));
+                        range[1] = std::max(range[1], static_cast<int32_t>(slots[d]) + 1);
+                    }
+                }
+            }
+            if (local_bounds[cache]) {
+                ggml_backend_tensor_set(local_bounds[cache], range, 0, sizeof(range));
+            }
+            if (bits) {
+                ggml_backend_tensor_set(bits, range, 0, sizeof(range));
+                continue;
+            }
+            for (int row = 0; row < width; ++row) {
+                const int group = paths.query_group[row];
+                // One canonical mask per query. Other groups discard this
+                // query's output, so they can safely share the same mask.
+                auto * mask = masks + row*keys;
+                ggml_fp16_t before[muse_group_paths::max_rows];
+                for (int d = 0; d < width; ++d) {
+                    before[d] = mask[slots[d]];
+                }
+                for (int d = 0; d < width; ++d) {
+                    mask[slots[d]] = before[paths.maps[group][d]];
+                }
+            }
+        }
+    }
+};
 
 void llm_graph_input_attn_k_iswa::set_input(const llama_ubatch * ubatch) {
     // base tensors may not be allocated if there are no non-SWA attention layers
@@ -3460,7 +3687,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         const muse_cuda_group_input * grouped,
+                bool   is_swa) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3518,6 +3747,36 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
+        if (grouped && (grouped->group_keys[is_swa] || grouped->visibility[is_swa])) {
+            // Register the maps before ggml_build_forward_expand walks the inputs.
+            auto * fa = cur;
+            auto * backend_dev = model.dev_layer(il);
+            const auto * device = backend_dev ? ggml_backend_dev_name(backend_dev) : nullptr;
+            GGML_ASSERT(fa && fa->op == GGML_OP_FLASH_ATTN_EXT && !fa->src[5] &&
+                !fa->src[6] && !fa->src[7] && !fa->src[8] &&
+                device && std::strncmp(device, "CUDA", 4) == 0);
+            fa->src[5] = grouped->group_keys[is_swa];
+            fa->src[8] = fa->src[5] ? grouped->query_groups : nullptr;
+            const auto visibility = grouped->visibility[is_swa];
+            fa->src[9] = visibility ? visibility : grouped->local_bounds[is_swa];
+            fa->op_params[10] = grouped->local_math_flags | (visibility ? 4 : 0);
+            fa->op_params[9] = 0x4d545245;
+            // This descriptor has a CUDA implementation only.
+            GGML_ASSERT(ggml_backend_dev_supports_op(backend_dev, fa));
+        }
+
+        if (grouped && !is_swa && grouped->compact_tree_mask) {
+            GGML_ASSERT(!kq_mask && !kv_rows && !bias && !sinks && !cur->src[9]);
+            cur->src[9] = grouped->compact_tree_mask;
+            cur->op_params[10] = muse38j::tree_mask_flag;
+            GGML_ASSERT(ggml_backend_dev_supports_op(model.dev_layer(il), cur));
+        }
+        if (grouped && !is_swa && grouped->compact_prefill) {
+            GGML_ASSERT(!kq_mask && !kv_rows && !bias && !sinks && !cur->src[9]);
+            cur->src[9] = grouped->compact_prefill;
+            cur->op_params[10] = muse38i::compact_mask_flag;
+            GGML_ASSERT(ggml_backend_dev_supports_op(model.dev_layer(il), cur));
+        }
 
         if (v_mla) {
 #if 0
@@ -4179,7 +4438,10 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il),
+            dynamic_cast<const muse_cuda_group_input *>(inp), is_swa);
+
+
     gctx.cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -4429,13 +4691,41 @@ llm_graph_input_attn_kv_msa * llm_graph_context::build_attn_inp_kv_msa(bool msa_
 llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_iswa_context *>(mctx);
 
-    auto inp = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, mctx_cur);
+    auto inp = std::make_unique<muse_cuda_group_input>(hparams, cparams, mctx_cur);
+    inp->tree_batch = muse_cuda_tree_batch(ubatch, cparams);
+    const bool grouped = model.arch == LLM_ARCH_MUSE_GLIMMER && muse_cuda_group_batch(ubatch, cparams);
+    const bool request_visibility = muse38g::enabled("MUSE_38G_MASKFREE") && inp->tree_batch;
+    static const bool physical = std::getenv("MUSE_IQ2_1M") &&
+        (std::getenv("MUSE_LC_SPARSE") || std::getenv("MUSE_LC_FLAT"));
+    const bool compact_tree = muse_cuda_mapped_tree_mask(model, ubatch, cparams, *mctx_cur->get_base());
+    const bool base_physical = compact_tree || (physical && mctx_cur->get_base()->get_n_kv() > 65536);
+    const bool visibility[2] = {
+        request_visibility && !base_physical && muse_cuda_compact_visibility(model, ubatch, cparams, *mctx_cur->get_base(), false),
+        request_visibility && muse_cuda_compact_visibility(model, ubatch, cparams, *mctx_cur->get_swa(), true),
+    };
+    const bool group_cache[2] = {
+        grouped && !base_physical && (!request_visibility || visibility[0]),
+        grouped && (!request_visibility || visibility[1]),
+    };
 
     {
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        if (mctx_cur->get_base()->muse38i_prefill()) {
+            GGML_ASSERT(!visibility[0] && !inp->tree_batch && ubatch.n_tokens == 256);
+            inp->compact_prefill_n_kv = mctx_cur->get_base()->get_n_kv();
+            inp->compact_prefill = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+            ggml_set_input(inp->compact_prefill);
+            ggml_set_name(inp->compact_prefill, "muse_38i_causal_limit");
+        } else if (compact_tree) {
+            inp->compact_tree_keys = mctx_cur->get_base()->get_n_kv();
+            inp->compact_tree_mask = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, muse38j::tree_mask_words(ubatch.n_tokens));
+            ggml_set_input(inp->compact_tree_mask);
+            ggml_set_name(inp->compact_tree_mask, "muse_38j_tree_mask");
+        } else if (!visibility[0]) {
+            inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        }
     }
 
     {
@@ -4444,7 +4734,73 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
+        if (!visibility[1]) {
+            inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
+        }
+    }
+
+    if (visibility[0] || visibility[1]) {
+        static const bool once = [] {
+            LLAMA_LOG_INFO("Muse compact tree visibility active on resident KV layers\n");
+            return true;
+        }();
+        (void) once;
+        inp->visibility_width = ubatch.n_tokens;
+        for (int cache = 0; cache < 2; ++cache) {
+            if (!visibility[cache]) continue;
+            const int64_t keys = cache ? mctx_cur->get_swa()->get_n_kv() : mctx_cur->get_base()->get_n_kv();
+            inp->visibility[cache] = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, keys + 2);
+            ggml_set_input(inp->visibility[cache]);
+            ggml_set_name(inp->visibility[cache], "muse_tree_visibility");
+        }
+    }
+    if (group_cache[0] || group_cache[1]) {
+        const int width = muse_branches.width;
+        const int groups = width/2;
+        inp->query_groups = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, width);
+        ggml_set_input(inp->query_groups);
+        ggml_set_name(inp->query_groups, "muse_tree_query_group");
+        for (int cache = 0; cache < 2; ++cache) {
+            if (!group_cache[cache]) continue;
+            const auto & mask = cache ? inp->self_attn_mask_swa : inp->self_attn_mask;
+            const int64_t keys = cache ? mctx_cur->get_swa()->get_n_kv() : mctx_cur->get_base()->get_n_kv();
+            GGML_ASSERT(!mask.raw || (!mask.rows && mask.raw->type == GGML_TYPE_F16 && mask.raw->ne[0] == keys));
+            static const bool compact_maps = std::getenv("MUSE_KV_CHANGES") != nullptr;
+            if (!cache && compact_maps && sched && keys >= 4096 && keys <= 1048576 && keys % 256 == 0) {
+                for (int ib=0; ib<ggml_backend_sched_get_n_backends(sched); ++ib) {
+                    auto * backend=ggml_backend_sched_get_backend(sched,ib);
+                    auto * dev=ggml_backend_get_device(backend);
+                    if (!dev || std::strcmp(ggml_backend_dev_name(dev),"CUDA0")!=0) continue;
+                    // Only width changed (slot,physical row) pairs per group.
+                    // A single GPU expansion is shared by all full attention layers.
+                    auto * in=ggml_new_tensor_2d(ctx0,GGML_TYPE_I32,2*width,groups);
+                    ggml_tensor * args[]={in};
+                    auto * out=ggml_custom_4d(ctx0,GGML_TYPE_I32,keys,groups,1,1,args,1,
+                        nullptr,GGML_N_TASKS_MAX,(void *)"ggml_internal_muse_group_keys");
+                    if (ggml_backend_dev_supports_op(dev,out)) {
+                        ggml_set_input(in);
+                        ggml_set_name(in,"muse_tree_changes");
+                        inp->group_changes[cache]=in;
+                        inp->group_keys[cache]=out;
+                        ggml_backend_sched_set_tensor_backend(sched,out,backend);
+                    }
+                    break;
+                }
+            }
+            if (!inp->group_keys[cache]) {
+                inp->group_keys[cache] = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, keys, groups);
+                ggml_set_input(inp->group_keys[cache]);
+            }
+            ggml_set_name(inp->group_keys[cache], "muse_tree_keys");
+            static const bool tile_local = std::getenv("MUSE_BRANCH_TILE_LOCAL") != nullptr;
+            static const bool prefix_share = std::getenv("MUSE_BRANCH_PREFIX_SHARE") != nullptr;
+            inp->local_math_flags = (tile_local ? 1 : 0) | (prefix_share ? 2 : 0);
+            if (!visibility[cache] && inp->local_math_flags) {
+                inp->local_bounds[cache] = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 2);
+                ggml_set_input(inp->local_bounds[cache]);
+                ggml_set_name(inp->local_bounds[cache], "muse_tree_local_bounds");
+            }
+        }
     }
 
     inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
@@ -5091,7 +5447,7 @@ void llm_graph_context::build_layer_inp_dev() const {
         GGML_ASSERT(src != nullptr && "layer input tensor is null");
         GGML_ASSERT(src->ne[0] == n_embd);
 
-        ggml_tensor * dst = ggml_view_2d(ctx0, layer_inp_dev, n_embd, layer_inp_dev->ne[1], layer_inp_dev->nb[1], col*n_embd*ggml_element_size(layer_inp_dev));
+        ggml_tensor * dst = ggml_view_2d(ctx0, layer_inp_dev, n_embd, layer_inp_dev->ne[1], layer_inp_dev->nb[1], col*ggml_row_size(layer_inp_dev->type, n_embd));
         ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dst, ggml_reshape_2d(ctx0, src, n_embd, n_tokens), inp->idxs));
         col++;
     }

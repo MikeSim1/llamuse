@@ -1,4 +1,15 @@
 #include "server-context.h"
+#include "../../src/muse-38kn-slot-api.h"
+#include "../../src/muse-38kn-slot-appendix.h"
+#include "muse-branch-pick.h"
+#include "muse-38j-server.h"
+#include "muse-38kn-pipeline.h"
+#include "muse-38i-draft.h"
+#include "muse-38kn-draft.h"
+#include "muse-38kn-burst-server.h"
+#include "muse-question.h"
+#include "dense-refresh.h"
+#include "muse-draft.h"
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
@@ -17,15 +28,26 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "ggml-backend.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "muse-38g.h"
+#include "muse-38g-overlap.h"
+#include "../../ggml/src/muse-38kn.h"
+#include "muse-38g-recovery.h"
+#include "muse-hidraft.h"
+#include "muse-38i-draft-policy.h"
+#include "../../ggml/src/muse-fastpp.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "../mtmd/muse-38l-vision.h"
+extern "C" LLAMA_API void muse_38e_set_selector(llama_context *, uint64_t, int, float, int);
 #include "base64.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
@@ -44,6 +66,7 @@
 #endif
 #include <windows.h>
 #endif
+#include "../../src/muse-38kn-slot-file.h"
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
@@ -335,6 +358,7 @@ struct server_batch {
 };
 
 struct server_slot {
+    muse_race race;
     int id;
 
     llama_context * ctx_tgt = nullptr;
@@ -512,6 +536,37 @@ struct server_slot {
     std::unique_ptr<server_realtime_slot> rt;
 
     server_slot_stats stats;
+    dense_refresh::policy refresh_policy;
+    muse_draft::policy adaptive_draft;
+    int verification_rows = 0;
+    muse38j::tree_budget verifier_budget;
+    muse38j::fork_history fork_history;
+    muse38j::recycle_cache recycle;
+    llama_tokens second_draft;
+    muse38kn::pipeline::state pipeline;
+    bool eligible_38j = false;
+    int64_t verifier_start_us = 0;
+    muse38kn::round_scheduler round_scheduler;
+    muse38kn::draft_choice next_draft;
+    muse38kn::copy_policy copy_policy;
+    llama_tokens next_copy;
+    int next_copy_depth = 0;
+    bool next_copy_verified = false;
+    int copy_verified_width = 0;
+    std::array<muse38kn_burst::dispatch_policy, muse38kn_burst::source_count> copy_burst_policy{};
+    muse38kn_burst::source copy_burst_source = muse38kn_burst::external_copy;
+    int64_t copy_burst_start_us = 0;
+    int32_t copy_burst_position = 0;
+    bool copy_burst_used = false;
+    uint64_t renewal_request = 0;
+    int64_t renewal_task = -1;
+    bool renewal_changed = false;
+    bool renewal_fallback = false;
+    muse38g::recovery recovery;
+    int adaptive_draft_depth = 0;
+    int adaptive_draft_max = 0;
+    bool adaptive_draft_sampled = false;
+    int64_t adaptive_draft_start_us = 0;
 
     // accepted tokens per draft position
     // not in server_slot_stats to avoid copying to every task result
@@ -555,11 +610,39 @@ struct server_slot {
         preempt_checkpoints.clear();
 
         task_prev = std::move(task);
+        race = {};
         task.reset();
 
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
         n_accepted_per_pos.clear();
+        refresh_policy = {};
+        adaptive_draft = {};
+        verification_rows = 0;
+        verifier_budget = {};
+        fork_history.reset();
+        recycle.clear();
+        second_draft.clear();
+        pipeline = {};
+        eligible_38j = false;
+        verifier_start_us = 0;
+        round_scheduler = {};
+        next_draft = {};
+        copy_policy = {};
+        next_copy.clear();
+        next_copy_depth = 0;
+        next_copy_verified = false;
+        copy_verified_width = 0;
+        copy_burst_policy = {};
+        copy_burst_start_us = 0;
+        copy_burst_position = 0;
+        copy_burst_used = false;
+        renewal_request = 0;
+        renewal_task = -1;
+        renewal_changed = renewal_fallback = false;
+        recovery = {};
+        adaptive_draft_depth = 0;
+        adaptive_draft_sampled = false;
 
         n_predict_max = -1;
 
@@ -729,6 +812,29 @@ struct server_slot {
         return n_draft_max;
     }
 
+    bool next_uses_recycle() const {
+        return eligible_38j && muse38j_server::options().recycle && !next_copy_depth &&
+                (next_draft.arm < 0 || next_draft.acquire_recycle);
+    }
+
+    // The source span is inside the committed prefix. The anchor has been sampled
+    // by the target, but is still pending insertion into the target's KV.
+    void prepare_copy(const llama_vocab * vocab, int limit) {
+        const auto & history = prompt.tokens.get_tokens();
+        const auto match = muse38kn::find_copy(history.data(), history.size(), sampled, limit);
+        int count = 0;
+        const int vocab_size = llama_vocab_n_tokens(vocab);
+        while (count < match.count) {
+            const auto id = history[match.first + count];
+            if (id < 0 || id >= vocab_size || llama_vocab_is_eog(vocab, id)) break;
+            ++count;
+        }
+        const int depth = count >= 15 ? 15 : count >= 7 ? 7 : 0;
+        if (depth) {
+            next_copy.assign(history.begin() + match.first, history.begin() + match.first + depth);
+        }
+    }
+
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
     void handle_last_sampled_token(server_batch & batch) {
         bool add_ok = true;
@@ -884,6 +990,7 @@ struct server_slot {
     }
 
     void print_timings() const {
+        race.stats.print();
         const double t_prompt_total = stats.t_prompt_ms();
         const double t_gen_total    = stats.t_gen_ms();
 
@@ -1109,6 +1216,14 @@ static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, 
 //
 // server_context_impl (private implementation)
 //
+
+// Optional text-only rollback margin, measured in tokens. The same boundary
+// controls snapshot creation and how much recent DFlash history to retain.
+static int muse_edit_margin() {
+    static const int margin = std::getenv("MUSE_EDIT_TAIL") ?
+        std::clamp(std::atoi(std::getenv("MUSE_EDIT_TAIL")), 0, 2048) : 0;
+    return margin;
+}
 
 struct server_context_impl {
     friend struct server_context;
@@ -1342,6 +1457,11 @@ private:
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
         const bool has_mmproj = !params.mmproj.path.empty();
+        if (muse38l_vision::enabled() && (!has_mmproj ||
+                !muse38l_vision::is_secondary_gpu(params_base.mmproj_use_gpu, params_base.mmproj_device))) {
+            SRV_ERR("%s\n", "MUSE_38L_VISION requires --mmproj and --mmproj-device CUDA1");
+            return false;
+        }
         const bool has_draft = params.speculative.has_dft();
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
@@ -2417,6 +2537,15 @@ private:
         slot.sampled = result.tok;
 
         slot.generated.append(token_str, result.tok);
+        static const bool recover = muse38g::enabled("MUSE_38G_RECOVERY");
+        if (recover && slots.size() == 1 && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                !slot.prompt.tokens.has_mtmd) {
+            // A forced token breaks the observed sequence, even if recovery
+            // was armed earlier in the same verified path.
+            const bool reset = result.tok < 0 || !common_sampler_muse_can_recover(slot.smpl.get()) ||
+                    llama_vocab_is_control(vocab, result.tok) || llama_vocab_is_eog(vocab, result.tok);
+            slot.recovery.accept(result.tok, token_str, reset);
+        }
         if (slot.task->params.return_tokens) {
             slot.generated_tokens.push_back(result.tok);
         }
@@ -3112,7 +3241,28 @@ private:
     // checkpoints are appended to the slot save file, after the llama state payload
     // they cannot be recreated from the final state alone (a recurrent state cannot be rewound)
     static constexpr uint32_t SLOT_CKPT_MAGIC   = 0x504b4353; // "SCKP"
-    static constexpr uint32_t SLOT_CKPT_VERSION = 1;
+    muse38kn_slot::appendix_policy slot_appendices(bool shared_snapshot) const {
+        using namespace muse38kn_slot;
+        appendix_policy policy{shared_snapshot, require_draft_identity(), {}};
+        if (shared_snapshot && ctx_dft && model_dft) {
+            const size_t words = muse_38kn_slot_model_identity(model_dft, nullptr, 0);
+            if (words > 0 && words < max_identity_words) {
+                policy.loaded_draft.resize(words);
+                if (muse_38kn_slot_model_identity(model_dft, policy.loaded_draft.data(), words) == words) {
+                    policy.loaded_draft.push_back(calibrated_draft());
+                } else {
+                    policy.loaded_draft.clear();
+                }
+            }
+        }
+        return policy;
+    }
+
+    static std::filesystem::path slot_appendix_path(const std::string & filepath,
+            const muse38kn_slot::appendix_policy & policy) {
+        return (policy.shared_snapshot || policy.require_identity) ?
+                std::filesystem::u8path(filepath) : std::filesystem::path(filepath);
+    }
 
     static bool ckpt_read(std::ifstream & ifs, void * dst, size_t size, size_t & n_read) {
         if (!ifs.read((char *) dst, size)) {
@@ -3123,14 +3273,8 @@ private:
     }
 
     template <typename Buf>
-    static bool ckpt_read_buf(std::ifstream & ifs, Buf & buf, size_t n_avail, size_t & n_read) {
-        uint64_t n = 0;
-        // check the size against the bytes left in the file before allocating, the size field may be corrupted
-        if (!ckpt_read(ifs, &n, sizeof(n), n_read) || n > n_avail - n_read) {
-            return false;
-        }
-        buf.resize(n);
-        return n == 0 || ckpt_read(ifs, buf.data(), n, n_read);
+    static bool ckpt_read_buf(std::ifstream & ifs, Buf & buf, size_t n_avail, size_t & n_read, bool keep = true) {
+        return muse38kn_slot::read_draft_blob(ifs, buf, n_avail, n_read, keep);
     }
 
     static void ckpt_write(std::ofstream & ofs, const void * src, size_t size, size_t & n_written) {
@@ -3139,8 +3283,8 @@ private:
     }
 
     template <typename Buf>
-    static void ckpt_write_buf(std::ofstream & ofs, const Buf & buf, size_t & n_written) {
-        const uint64_t n = buf.size();
+    static void ckpt_write_buf(std::ofstream & ofs, const Buf & buf, size_t & n_written, bool keep = true) {
+        const uint64_t n = keep ? buf.size() : 0;
         ckpt_write(ofs, &n, sizeof(n), n_written);
         if (n > 0) {
             ckpt_write(ofs, buf.data(), n, n_written);
@@ -3148,30 +3292,34 @@ private:
     }
 
     // returns false if the appendix could not be written completely
-    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written,
+            const muse38kn_slot::appendix_policy & policy) const {
         n_written = 0;
         if (slot.prompt.checkpoints.empty()) {
             return true;
         }
-        std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
+        std::ofstream ofs(slot_appendix_path(filepath, policy), std::ios::binary | std::ios::app);
         if (!ofs) {
             SLT_WRN(slot, "failed to append context checkpoints to '%s'\n", filepath.c_str());
             return false;
         }
         const uint32_t magic   = SLOT_CKPT_MAGIC;
-        const uint32_t version = SLOT_CKPT_VERSION;
+        const uint32_t version = policy.version();
         const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
         ckpt_write(ofs, &version, sizeof(version), n_written);
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
+        if (policy.shared_snapshot && !muse38kn_slot::write_draft_identity(ofs, policy.loaded_draft, n_written)) {
+            return false;
+        }
         for (const auto & ckpt : slot.prompt.checkpoints) {
             const auto & cur = *ckpt;
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
             ckpt_write_buf(ofs, cur.data_tgt,  n_written);
-            ckpt_write_buf(ofs, cur.data_dft,  n_written);
-            ckpt_write_buf(ofs, cur.data_spec, n_written);
+            ckpt_write_buf(ofs, cur.data_dft,  n_written, policy.write_draft());
+            ckpt_write_buf(ofs, cur.data_spec, n_written, policy.write_draft());
         }
         ofs.flush();
         if (!ofs) {
@@ -3184,8 +3332,9 @@ private:
     }
 
     // returns the number of bytes consumed, 0 if there is no usable appendix
-    size_t load_slot_checkpoints(const std::string & filepath, size_t offset, server_slot & slot) const {
-        std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
+    size_t load_slot_checkpoints(const std::string & filepath, size_t offset, server_slot & slot,
+            const muse38kn_slot::appendix_policy & policy) const {
+        std::ifstream ifs(slot_appendix_path(filepath, policy), std::ios::binary | std::ios::ate);
         const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
         if (!ifs || file_size < offset || !ifs.seekg(offset)) {
             return 0;
@@ -3198,11 +3347,16 @@ private:
         if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) || magic != SLOT_CKPT_MAGIC) {
             return 0;
         }
-        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_CKPT_VERSION ||
-            !ckpt_read(ifs, &count,   sizeof(count),   n_read)) {
+        muse38kn_slot::identity saved;
+        if (!ckpt_read(ifs, &version, sizeof(version), n_read) ||
+            (version != muse38kn_slot::legacy_appendix && version != muse38kn_slot::identified_appendix) ||
+            !ckpt_read(ifs, &count,   sizeof(count),   n_read) ||
+            (version == muse38kn_slot::identified_appendix &&
+                !muse38kn_slot::read_draft_identity(ifs, saved, n_avail, n_read))) {
             SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
             return 0;
         }
+        const bool keep_draft = policy.use_draft(version, saved);
         std::list<std::shared_ptr<common_prompt_checkpoint>> checkpoints;
         for (uint32_t i = 0; i < count; ++i) {
             auto ckpt = std::make_shared<common_prompt_checkpoint>();
@@ -3212,8 +3366,8 @@ private:
                 !ckpt_read(ifs, &cur.pos_min,  sizeof(cur.pos_min),  n_read) ||
                 !ckpt_read(ifs, &cur.pos_max,  sizeof(cur.pos_max),  n_read) ||
                 !ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) ||
-                !ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read) ||
-                !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read)) {
+                !ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read, keep_draft) ||
+                !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read, keep_draft)) {
                 SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                 return 0;
             }
@@ -3227,7 +3381,7 @@ private:
                 checkpoints.pop_front();
             }
         }
-        // the slot file does not check the draft context - test-load one draft checkpoint, drop the draft data if it does not fit
+        // Even the same draft file may have a different context layout.
         if (ctx_dft != nullptr && !checkpoints.empty() && !checkpoints.back()->data_dft.empty()) {
             const bool ok = checkpoints.back()->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
@@ -3246,11 +3400,13 @@ private:
     // the live draft state follows the checkpoints: the full draft context and the speculative state
     // the llama state payload holds the target context only
     static constexpr uint32_t SLOT_DRAFT_MAGIC   = 0x54464453; // "SDFT"
-    static constexpr uint32_t SLOT_DRAFT_VERSION = 1;
-
     // returns false if the draft state could not be written completely
-    bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+    bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written,
+            const muse38kn_slot::appendix_policy & policy) const {
         n_written = 0;
+        if (!policy.write_draft()) {
+            return true;
+        }
         std::vector<uint8_t> data_dft;
         std::vector<uint8_t> data_spec;
         if (ctx_dft != nullptr) {
@@ -3261,15 +3417,18 @@ private:
         if (data_dft.empty() && data_spec.empty()) {
             return true;
         }
-        std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
+        std::ofstream ofs(slot_appendix_path(filepath, policy), std::ios::binary | std::ios::app);
         if (!ofs) {
             SLT_WRN(slot, "failed to append the draft state to '%s'\n", filepath.c_str());
             return false;
         }
         const uint32_t magic   = SLOT_DRAFT_MAGIC;
-        const uint32_t version = SLOT_DRAFT_VERSION;
+        const uint32_t version = policy.version();
         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
         ckpt_write(ofs, &version, sizeof(version), n_written);
+        if (policy.shared_snapshot && !muse38kn_slot::write_draft_identity(ofs, policy.loaded_draft, n_written)) {
+            return false;
+        }
         ckpt_write_buf(ofs, data_dft,  n_written);
         ckpt_write_buf(ofs, data_spec, n_written);
         ofs.flush();
@@ -3283,11 +3442,15 @@ private:
 
     // returns the number of bytes consumed, 0 if there is no usable draft state
     // the draft starts empty unless the file holds a draft state that fits the draft context
-    size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot) const {
+    size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot,
+            const muse38kn_slot::appendix_policy & policy) const {
         if (ctx_dft != nullptr) {
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
         }
-        std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
+        if (policy.require_identity || policy.shared_snapshot) {
+            common_speculative_clear_saved_state(spec.get(), slot.id);
+        }
+        std::ifstream ifs(slot_appendix_path(filepath, policy), std::ios::binary | std::ios::ate);
         const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
         if (!ifs || file_size < offset || !ifs.seekg(offset)) {
             return 0;
@@ -3299,13 +3462,25 @@ private:
         if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) || magic != SLOT_DRAFT_MAGIC) {
             return 0;
         }
-        std::vector<uint8_t> data_dft;
-        std::vector<uint8_t> data_spec;
-        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_DRAFT_VERSION ||
-            !ckpt_read_buf(ifs, data_dft,  n_avail, n_read) ||
-            !ckpt_read_buf(ifs, data_spec, n_avail, n_read)) {
+        muse38kn_slot::identity saved;
+        if (!ckpt_read(ifs, &version, sizeof(version), n_read) ||
+                (version != muse38kn_slot::legacy_appendix && version != muse38kn_slot::identified_appendix) ||
+                (version == muse38kn_slot::identified_appendix &&
+                    !muse38kn_slot::read_draft_identity(ifs, saved, n_avail, n_read))) {
             SLT_WRN(slot, "invalid draft state in '%s' - ignored\n", filepath.c_str());
             return 0;
+        }
+        const bool keep_draft = policy.use_draft(version, saved);
+        std::vector<uint8_t> data_dft;
+        std::vector<uint8_t> data_spec;
+        if (!ckpt_read_buf(ifs, data_dft, n_avail, n_read, keep_draft) ||
+                !ckpt_read_buf(ifs, data_spec, n_avail, n_read, keep_draft)) {
+            SLT_WRN(slot, "invalid draft state in '%s' - ignored\n", filepath.c_str());
+            return 0;
+        }
+        if (!keep_draft) {
+            SLT_DBG(slot, "draft state in '%s' has no matching model identity\n", filepath.c_str());
+            return n_read;
         }
         if (!data_dft.empty()) {
             if (ctx_dft == nullptr ||
@@ -3580,26 +3755,57 @@ private:
                         break;
                     }
 
+                    std::string output_path = filepath;
+#if defined(_WIN32)
+                    std::unique_ptr<muse38kn_slot::staged_file> transaction;
+                    if (muse38kn_slot::incremental_writes()) {
+                        try {
+                            const auto destination = muse38kn_slot::normalize(filepath.c_str());
+                            muse38kn_slot::require(mctx == nullptr, "shared KV snapshots are text-only");
+                            muse38kn_slot::require(muse38kn_slot::compatible_destination(destination, LLAMA_STATE_SEQ_MAGIC),
+                                    "choose a new filename for a shared KV snapshot to preserve the existing slot file");
+                            transaction = std::make_unique<muse38kn_slot::staged_file>(destination, LLAMA_STATE_SEQ_MAGIC);
+                            output_path = transaction->path().u8string();
+                        } catch (const std::exception & err) {
+                            send_error(task, err.what(), ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                    }
+#endif
                     GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
                     const size_t nwrite = llama_state_seq_save_file(
-                        ctx_tgt, filepath.c_str(), slot->id,
+                        ctx_tgt, output_path.c_str(), slot->id,
                         reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
                     if (nwrite == 0) {
                         send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
                         break;
                     }
 
+                    const auto appendices = slot_appendices(muse38kn_slot::incremental_writes());
                     size_t nwrite_ckpt = 0;
-                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
+                    if (!save_slot_checkpoints(output_path, *slot, nwrite_ckpt, appendices)) {
                         send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
                         break;
                     }
 
                     size_t nwrite_dft = 0;
-                    if (!save_slot_draft(filepath, *slot, nwrite_dft)) {
+                    if (!save_slot_draft(output_path, *slot, nwrite_dft, appendices)) {
                         send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
                         break;
                     }
+#if defined(_WIN32)
+                    if (transaction) {
+                        try {
+                            const auto destination = muse38kn_slot::normalize(filepath.c_str());
+                            muse38kn_slot::require(muse38kn_slot::compatible_destination(destination, LLAMA_STATE_SEQ_MAGIC),
+                                    "shared KV destination changed during save");
+                            transaction->publish(true);
+                        } catch (const std::exception & err) {
+                            send_error(task, err.what(), ERROR_TYPE_SERVER);
+                            break;
+                        }
+                    }
+#endif
 
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
@@ -3634,41 +3840,93 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
+                    bool target_touched = false;
+                    bool shared_snapshot = false;
                     size_t nread = 0;
+#if defined(_WIN32)
+                    std::unique_ptr<muse38kn_slot::file_handle> restore_lock;
+#endif
                     try {
+#if defined(_WIN32)
+                        if (muse38kn_slot::require_draft_identity()) {
+                            const auto path = muse38kn_slot::normalize(filepath.c_str());
+                            restore_lock = std::make_unique<muse38kn_slot::file_handle>(CreateFileW(path.c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+                            const auto stamp = muse38kn_slot::identify(restore_lock->get());
+                            uint32_t header[2]{};
+                            DWORD actual = 0;
+                            muse38kn_slot::require(stamp.index && ReadFile(restore_lock->get(), header, sizeof(header), &actual, nullptr) &&
+                                    actual == sizeof(header) && header[0] == LLAMA_STATE_SEQ_MAGIC, "invalid slot file header");
+                            shared_snapshot = header[1] == muse38kn_slot::shared_version;
+                        }
+#endif
                         size_t n_packed = 0;
-                        llama_tokens packed;
                         nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, nullptr, 0, &n_packed);
-                        if (nread != 0) {
-                            packed.resize(std::max<size_t>(1, n_packed));
-                            nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, packed.data(), packed.size(), &n_packed);
-                        }
-                        if (nread == 0) {
-                            throw std::runtime_error("No available space in KV cache or invalid slot save file");
-                        }
-                        packed.resize(n_packed);
-
-                        server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
-
-                        if (restored.size() > (size_t) slot->n_ctx) {
-                            throw std::runtime_error("Restored prompt does not fit in the slot context");
+                        muse38kn_slot::require(nread != 0, "invalid slot save file");
+                        if (mctx == nullptr) {
+                            // The text serialization prefix adds four words.
+                            muse38kn_slot::require(n_packed <= uint64_t(slot->n_ctx) + 4,
+                                    "restored prompt does not fit in the slot context");
                         }
 
-                        if (!restored.validate(ctx_tgt)) {
-                            throw std::runtime_error("Invalid tokens in slot save file");
+                        struct prompt_check {
+                            llama_context * ctx;
+                            size_t capacity;
+                            bool has_media;
+                            std::optional<server_tokens> restored;
+                            std::string error;
+                        } preflight{ctx_tgt, size_t(slot->n_ctx), mctx != nullptr, {}, {}};
+                        const muse38kn_slot::restore_options options{
+                            &target_touched,
+                            [](const llama_token * tokens, size_t count, void * data) {
+                                auto & check = *static_cast<prompt_check *>(data);
+                                try {
+                                    auto restored = server_tokens::deserialize(llama_tokens(tokens, tokens + count), check.has_media);
+                                    muse38kn_slot::require(restored.size() <= check.capacity,
+                                            "restored prompt does not fit in the slot context");
+                                    muse38kn_slot::require(restored.validate(check.ctx), "invalid tokens in slot save file");
+                                    check.restored.emplace(std::move(restored));
+                                    return true;
+                                } catch (const std::exception & err) {
+                                    check.error = err.what();
+                                    return false;
+                                }
+                            },
+                            &preflight,
+                            mctx == nullptr,
+                        };
+                        llama_tokens packed(std::max<size_t>(1, n_packed));
+                        nread = muse_38kn_slot_restore(ctx_tgt, filepath.c_str(), slot->id,
+                                packed.data(), packed.size(), &n_packed, &options);
+                        if (!nread || !preflight.restored) {
+                            throw std::runtime_error(preflight.error.empty() ?
+                                    "No available space in KV cache or invalid slot save file" : preflight.error);
                         }
-
                         slot->prompt.clear();
-                        slot->prompt.tokens = std::move(restored);
+                        slot->prompt.tokens = std::move(*preflight.restored);
                     } catch (const std::exception & err) {
-                        slot->prompt_clear();
+                        if (target_touched) {
+                            slot->prompt_clear();
+                        }
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
 
-                    // nread is the end offset of the llama state payload within the file
-                    const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
-                    const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                    size_t nread_ckpt = 0;
+                    size_t nread_dft = 0;
+                    try {
+                        const auto appendices = slot_appendices(shared_snapshot);
+                        nread_ckpt = load_slot_checkpoints(filepath, nread, *slot, appendices);
+                        nread_dft = load_slot_draft(filepath, nread + nread_ckpt, *slot, appendices);
+                    } catch (const std::exception & err) {
+                        slot->prompt.checkpoints.clear();
+                        if (ctx_dft) {
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot->id, -1, -1);
+                        }
+                        common_speculative_clear_saved_state(spec.get(), slot->id);
+                        SLT_WRN(*slot, "slot appendices ignored: %s\n", err.what());
+                    }
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -3784,6 +4042,7 @@ private:
     }
 
     void abort_all_slots(const std::string & reason) {
+        branch = {};
         for (auto & slot : slots) {
             if (slot.is_processing()) {
                 send_error(slot, reason, ERROR_TYPE_SERVER);
@@ -3977,16 +4236,45 @@ private:
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
         }
 
+        // Include the final prompt rows in full-history attention. The last
+        // prompt logit already decides the first token of the response.
+        static const bool question_tail = [] {
+            const char * enabled = std::getenv("MUSE_LC_QUESTION");
+            const char * active = std::getenv("MUSE_LC_SPARSE");
+            return enabled && std::strcmp(enabled, "1") == 0 &&
+                active && std::strcmp(active, "1048576") == 0 &&
+                std::getenv("MUSE_IQ2_1M") && std::getenv("MUSE_LC_PREFILL");
+        }();
+        int64_t remaining = -1;
+        const bool use_38c = muse_question::enable_38c();
+        if ((question_tail || use_38c) && slots.size() == 1 && !batch.has_embd() &&
+                slots[0].task && slots[0].task->type == SERVER_TASK_TYPE_COMPLETION &&
+                slots[0].task->n_tokens() > (use_38c ? muse_question::min_context() : 65536) &&
+                (slots[0].state == SLOT_STATE_DONE_PROMPT ||
+                 slots[0].state == SLOT_STATE_PROCESSING_PROMPT)) {
+            remaining = int64_t(slots[0].task->n_tokens()) -
+                int64_t(slots[0].prompt.n_tokens()) + batch.size();
+        }
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
+        const int question_width = remaining >= 0 ? muse_question::observation_limit(use_38c,
+                params_base.ctx_shift, llama_model_n_layer(model_tgt) == 52 &&
+                llama_model_n_embd(model_tgt) == 6656, llama_n_ubatch(ctx_tgt)) : muse_question::width;
         for (int32_t off = 0; off < batch.size(); off = off_next) {
-            const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            if (remaining >= 0) {
+                const int64_t left = remaining - off;
+                n_tokens = muse_question::chunk(n_tokens, left, question_width);
+                if (left <= muse_question::tail && (off == 0 || left == muse_question::tail)) {
+                    SRV_INF("Muse LC question tail active, remaining=%d chunk=%d\n", int(left), n_tokens);
+                }
+            }
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch.render(off, n_tokens);
-                bool ok = decode(n_batch, off);
+                bool ok = decode(n_batch, off, remaining >= 0 ? remaining - off : -1);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -4229,7 +4517,20 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                slot.verification_rows = 0;
+                slot.second_draft.clear();
+                slot.eligible_38j = false;
+                slot.verifier_start_us = 0;
+                slot.next_draft = {};
+                slot.pipeline.start_round();
+                slot.next_copy.clear();
+                slot.next_copy_depth = 0;
+                slot.next_copy_verified = false;
+                slot.adaptive_draft.verification.reset_round();
+                // Run a single target-only step to break a committed cycle. A replay
+                // must finish first, and a draft can never trip this detector.
+                const int n_draft_max = slot.recovery.pending() && slot.spec_draft.empty()
+                        ? 0 : slot.get_n_draft_max();
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -4254,22 +4555,153 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        // During synchronous drafting a text-only slot's token vector
+                        // remains valid and read-only until the queue returns.
+                        static const bool direct_history = [] {
+                            const char * v = std::getenv("MUSE_LC_DIRECT_HISTORY");
+                            return v && std::strcmp(v, "1") == 0;
+                        }();
+                        const bool borrow = direct_history && !params_base.ctx_shift &&
+                                !slot.prompt.tokens.has_mtmd && slot.prompt.n_tokens() > muse_question::min_context();
+                        if (!borrow) slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
 
+                        static const bool adapt = [] {
+                            const char * v = std::getenv("MUSE_LC_ADAPT_DRAFT");
+                            return v && std::strcmp(v, "1") == 0;
+                        }();
+                        static const bool resize_block = [] {
+                            const char * v = std::getenv("MUSE_LC_ADAPT_DRAFT_SHRINK");
+                            return v && std::strcmp(v, "1") == 0;
+                        }();
+                        const auto & draft_params = params_base.speculative.draft;
+                        static const bool tree16 = [] {
+                            const char * value = std::getenv("MUSE_LC_38C_TREE16");
+                            return muse_question::enable_38c() && value && std::strcmp(value, "1") == 0;
+                        }();
+                        static const bool sampled_width = [] {
+                            const char * value = std::getenv("MUSE_LC_38D_SAMPLED");
+                            return value && std::strcmp(value, "1") == 0;
+                        }();
+                        static const bool greedy_width = [] {
+                            const char * value = std::getenv("MUSE_LC_38D_GREEDY");
+                            return value && std::strcmp(value, "1") == 0;
+                        }();
+                        const bool ladder = tree16 && adapt && draft_params.n_max == 15 &&
+                                draft_params.n_min <= 3 && slots.size() == 1 &&
+                                model_dft && llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2;
+                        const float temperature = slot.task->params.sampling.temp;
+                        // Change the proposal budget only. Verification still uses the target sampler.
+                        const bool local_ladder = ladder && std::isfinite(temperature) &&
+                                ((sampled_width && spec_reject) || (greedy_width && temperature == 0.f)) &&
+                                params_base.n_parallel == 1 && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                                !slot.prompt.tokens.has_mtmd && !slot.task->params.sampling.n_probs &&
+                                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                                ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                                common_speculative_get_synth_probs(spec.get()).empty();
+                        slot.adaptive_draft_depth = 0;
+                        slot.adaptive_draft_sampled = local_ladder && spec_reject;
+                        const auto & j = muse38j_server::options();
+                        slot.eligible_38j = j.tree && local_ladder && temperature == 0.f && !slot.spec_is_replay &&
+                                slot.id == 0 && !params_base.ctx_shift && !muse38e::options().select &&
+                                !muse38g::enabled("MUSE_38G_TREE") && !muse38g::enabled("MUSE_38G_BUDGET") &&
+                                llama_model_dflash_selector_top_k(model_dft) == 16 &&
+                                llama_model_n_layer(model_tgt) == 52 && llama_model_n_embd(model_tgt) == 6656 &&
+                                llama_vocab_n_tokens(llama_model_get_vocab(model_tgt)) == 202048;
+                        const bool reasoning = slot.eligible_38j && common_sampler_muse_reasoning(slot.smpl.get());
+                        if (adapt && (draft_params.n_max != 15 || ladder) && model_dft &&
+                                (local_ladder || slot.prompt.n_tokens() > muse_question::min_context()) &&
+                                llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2) {
+                            slot.adaptive_draft_max = ladder && temperature != 0.f && !local_ladder
+                                    ? 7 : draft_params.n_max;
+                            slot.adaptive_draft_depth = slot.adaptive_draft.depth(
+                                    slot.adaptive_draft_max, draft_params.n_min, n_draft_max);
+                            // Choose the proposal cost before launching a draft. Refine the
+                            // verification width later using only the proposal distributions.
+                            if (local_ladder && n_draft_max >= 7 && muse38g::enabled("MUSE_38G_BUDGET") &&
+                                    (temperature == 0.f || slot.race.active) && !muse38e::options().select &&
+                                    llama_model_dflash_selector_top_k(model_dft) == 16) {
+                                slot.adaptive_draft_depth = slot.adaptive_draft.verification.proposal_depth(
+                                        slot.adaptive_draft_depth, slot.prompt.n_tokens(), n_draft_max);
+                            }
+                            const auto forced = muse38e::options().width;
+                            if (local_ladder && (forced == 7 || forced == 15) && n_draft_max >= forced) {
+                                slot.adaptive_draft_depth = forced;
+                            }
+                            const bool choose_depth = slot.eligible_38j && forced == 0 && muse38kn::enabled(13);
+                            const bool choose_features = slot.eligible_38j && muse38kn::enabled(15);
+                            if (!choose_depth && slot.eligible_38j && j.budget && n_draft_max >= 15 &&
+                                    slot.adaptive_draft_max >= 15 && forced == 0) {
+                                slot.adaptive_draft_depth = 15;
+                            }
+                            slot.adaptive_draft_start_us = ggml_time_us();
+                            if (choose_depth || choose_features) {
+                                const llama_pos prompt_end = slot.task->n_tokens();
+                                const bool can_try_second = j.second && borrow && muse38i::draft::eligible(
+                                        slot.prompt.tokens.pos_next(), prompt_end,
+                                        muse38i::draft::question_start(prompt_end,
+                                                slot.task->params.message_spans.last_user_message_pos()));
+                                const auto available = (j.pool ? unsigned(muse38kn::proposal_pool) : 0u) |
+                                        (j.fork ? unsigned(muse38kn::proposal_fork) : 0u) |
+                                        (j.recycle ? unsigned(muse38kn::proposal_recycle) : 0u) |
+                                        (can_try_second ? unsigned(muse38kn::proposal_second) : 0u);
+                                slot.next_draft = slot.round_scheduler.choose(slot.prompt.n_tokens(), reasoning,
+                                        std::min(n_draft_max, slot.adaptive_draft_max), slot.adaptive_draft_depth,
+                                        available, choose_depth, choose_features);
+                                slot.adaptive_draft_depth = slot.next_draft.depth;
+                            }
+                        }
+
+                        const auto & speculative_types = params_base.speculative.types;
+                        if (muse38kn::enabled(19) && slot.eligible_38j && !reasoning && n_draft_max >= 7 &&
+                                muse38e::options().width == 0 && !slot.race.indexed &&
+                                !slot.race.muse_next_owner.ptr && muse38kn::copy_compatible(speculative_types) &&
+                                llama_n_batch(ctx_tgt) >= 8 && llama_n_ubatch(ctx_tgt) >= 8 &&
+                                slot.inp_embd.empty() && common_sampler_muse_verify_greedy(slot.smpl.get()) &&
+                                !muse_38g_hidraft_available(ctx_dft) && slot.copy_policy.ready()) {
+                            const int copy_limit = std::min({n_draft_max, int(llama_n_batch(ctx_tgt)) - 1,
+                                                            int(llama_n_ubatch(ctx_tgt)) - 1});
+                            slot.prepare_copy(llama_model_get_vocab(model_tgt), copy_limit);
+                        }
+
+                        static const bool align_draft = muse_gsq_fastpp() &&
+                                muse38g::flag_one("MUSE_38I") && muse38g::flag_one("MUSE_38I_DRAFT");
+                        const llama_pos prompt_end = slot.task->n_tokens();
+                        const bool second = slot.eligible_38j && j.second && borrow &&
+                                (slot.next_draft.arm < 0 || (slot.next_draft.features & muse38kn::proposal_second));
+                        const llama_pos question = (align_draft || second) && borrow && !slot.spec_is_replay &&
+                                common_speculative_get_synth_probs(spec.get()).empty()
+                                ? muse38i::draft::question_start(prompt_end,
+                                        slot.task->params.message_spans.last_user_message_pos())
+                                : -1;
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
                             /* .n_max    = */ n_draft_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
+                            /* .prompt   = */ borrow ? &slot.prompt.tokens.get_tokens() : &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .dflash2_max = */ ladder && !slot.adaptive_draft_depth ? 7 : slot.adaptive_draft_depth,
+                            /* .dflash2_resize_block = */ resize_block,
+                            /* .dflash2_ladder = */ ladder,
+                            /* .fixed_prefix = */ borrow,
+                            /* .dflash2_question = */ question,
+                            /* .dflash2_prompt_end = */ prompt_end,
+                            /* .dflash2_second = */ second && question >= 0 ? &slot.second_draft : nullptr,
                         };
 
+                        auto & draft = common_speculative_get_draft_params(spec.get(), slot.id);
+                        if (muse38kn::enabled(34) && slot.eligible_38j && !spec_reject) {
+                            draft.dflash2_pipeline = &slot.pipeline;
+                        }
+                        if (!slot.next_copy.empty()) {
+                            draft.dflash2_copy = &slot.next_copy;
+                            draft.dflash2_copy_depth = &slot.next_copy_depth;
+                        }
                         drafting.push_back(&slot);
                     }
                 }
@@ -4279,7 +4711,76 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
-                common_speculative_draft(spec.get());
+                if (muse38e::options().select) {
+                    const auto & slot=*drafting.front();
+                    if (drafting.size()==1 && ctx_dft && slot.race.active && slot.task) {
+                        muse_38e_set_selector(ctx_dft,slot.race.key,int(slot.stats.n_gen),
+                                slot.task->params.sampling.temp,muse38e::options().keep);
+                    } else {
+                        muse_38e_set_selector(nullptr,0,0,0,16);
+                    }
+                }
+                const bool single = drafting.size() == 1 && slots.size() == 1 &&
+                        params_base.n_parallel == 1 && drafting.front()->id == 0;
+                const bool overlap_next = single && muse38kn::enabled(18) && drafting.front()->eligible_38j;
+                const bool overlap = overlap_next || (single && muse38g::enabled("MUSE_38G_OVERLAP"));
+                verify_batch_prepared.arm(overlap ? ctx_tgt : nullptr,
+                        overlap_next ? 16 : overlap ? muse_branch_plan::requested_rows(16) : 0, overlap_next);
+                if (overlap) {
+                    auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+                    dp.dflash2_enqueued = muse38g::verify_batch_prep::enqueued;
+                    dp.dflash2_enqueued_data = &verify_batch_prepared;
+                    dp.dflash2_enqueued_preserve_policy = overlap_next;
+                }
+                {
+                    auto * task = single ? drafting.front()->task.get() : nullptr;
+                    const uint64_t request = task && task->id >= 0 && muse_38g_hidraft_available(ctx_dft)
+                            ? uint64_t(task->id) + 1 : 0;
+                    muse_history_scope history(ctx_tgt, request);
+                    struct callback_reset {
+                        common_speculative_draft_params * dp;
+                        ~callback_reset() {
+                            if (!dp) return;
+                            dp->dflash2_enqueued = nullptr;
+                            dp->dflash2_enqueued_data = nullptr;
+                            dp->dflash2_enqueued_preserve_policy = false;
+                        }
+                    } cleanup{overlap ? &common_speculative_get_draft_params(spec.get(), 0) : nullptr};
+                    const auto & choice = drafting.front()->next_draft;
+                    muse38j_server::selector_scope expanded(single && drafting.front()->eligible_38j ? ctx_dft : nullptr,
+                            choice.arm < 0 || (choice.features & muse38kn::proposal_pool));
+                    common_speculative_draft(spec.get());
+                }
+                if (muse38e::options().select) muse_38e_set_selector(nullptr,0,0,0,16);
+                if (single && muse38g::enabled("MUSE_38G_BUDGET") && ctx_dft && model_dft &&
+                        !muse38e::options().select && muse38e::options().width == 0 &&
+                        llama_model_dflash_selector_top_k(model_dft) == 16 &&
+                        common_speculative_used_dflash2(spec.get(), 0) &&
+                        ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                        ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+                    auto & slot = *drafting.front();
+                    const int n = int(slot.spec_draft.size());
+                    if (slot.adaptive_draft_depth > 0 && !slot.spec_is_replay && slot.task &&
+                            (slot.task->params.sampling.temp == 0.f || slot.race.active) && (n == 7 || n == 15) &&
+                            (slot.spec_draft_q.empty() || slot.spec_draft_q.size() == slot.spec_draft.size())) {
+                        const int64_t now = ggml_time_us();
+                        const float * current_lattice = slot.pipeline.consumed();
+                        if (!current_lattice) current_lattice = llama_get_embeddings_nextn(ctx_dft);
+                        slot.verification_rows = slot.adaptive_draft.verification.begin_width(
+                                n, slot.prompt.n_tokens(), now, now - slot.adaptive_draft_start_us,
+                                current_lattice, llama_model_n_embd(model_dft),
+                                slot.task->params.sampling.temp, muse_branch_plan::requested_rows(n+1), true);
+                        static const bool reported = [] {
+                            SRV_INF("%s\n", "Muse 38g predictive verification budget active");
+                            return true;
+                        }();
+                        (void) reported;
+                        if (slot.verification_rows == 8 && n == 15) {
+                            slot.spec_draft.resize(7);
+                            if (!slot.spec_draft_q.empty()) slot.spec_draft_q.resize(7);
+                        }
+                    }
+                }
             });
         }
 
@@ -4636,7 +5137,37 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+                                // For an unwrapped sliding cache, both models still hold the
+                                // complete prefix. Avoid discarding it when the window threshold
+                                // would be clamped to zero. Keep normal rollback for any gaps.
+                                static const bool short_cache = std::getenv("MUSE_SHORT_CACHE") != nullptr;
+                                const bool whole_prefix = short_cache && n_swa_reuse > 0 &&
+                                    pos_min == 0 && pos_next > 0 && pos_next <= n_swa_reuse &&
+                                    slots.size() == 1 && ctx_dft && model_dft &&
+                                    llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
+                                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) >= pos_next - 1 &&
+                                    llama_memory_seq_pos_min(llama_get_memory(ctx_dft), slot.id) == 0 &&
+                                    llama_memory_seq_pos_max(llama_get_memory(ctx_dft), slot.id) >= pos_next - 1;
+                                const int32_t reuse_window = whole_prefix ? 0 : n_swa_reuse;
+                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, reuse_window, pos_min);
+
+                                // A prompt edit or appended turn can start inside a microbatch.
+                                // Replay its partial tile to use the same rounding path as a fresh
+                                // prompt. Never give up an existing checkpoint or a valid full hit.
+                                static const bool align_prefix = std::getenv("MUSE_ALIGN_PREFIX") != nullptr;
+                                const int32_t tile = (int32_t) llama_n_ubatch(ctx_tgt);
+                                if (align_prefix && has_new_tokens && !reuse.ckpt && reuse.n_past == n_past &&
+                                        tile >= 64 && tile <= 256 && tile % 64 == 0 && params_base.n_batch % tile == 0 &&
+                                        n_past >= tile && n_past % tile && pos_next == n_past &&
+                                        params_base.n_parallel == 1 &&
+                                        slots.size() == 1 && n_swa_reuse > 0 && ctx_dft && model_dft &&
+                                        llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2) {
+                                    const int32_t boundary = n_past - n_past % tile;
+                                    const auto aligned = slot.prompt.get_reuse(boundary, true, reuse_window, pos_min);
+                                    if (!aligned.ckpt && aligned.n_past == boundary && aligned.pos_next == boundary) {
+                                        reuse = aligned;
+                                    }
+                                }
 
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
@@ -4764,6 +5295,11 @@ private:
                     }
 
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
+                    // For local Muse with one text slot, retain the normal snapshots but take them
+                    // at batch boundaries. Avoid a separate forward pass for four trailing tokens.
+                    static const bool muse_prefill = std::getenv("MUSE_BATCH_CHECKPOINTS") != nullptr;
+                    const bool natural_boundaries = muse_prefill && n_swa > 0 && params_base.n_parallel == 1;
+
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
@@ -4879,7 +5415,7 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        if (do_checkpoint && !natural_boundaries && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
@@ -4893,7 +5429,7 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
+                        if (do_checkpoint && !natural_boundaries) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
@@ -4915,7 +5451,14 @@ private:
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                    // One extra snapshot for edits near the end of a long prompt. Save only
+                    // at a natural batch boundary and keep whole windows for both models.
+                    const int edit_tail = muse_edit_margin();
+                    const int64_t left = (int64_t) slot.task->n_tokens() - (int64_t) n_tokens_start;
+                    const bool edit_checkpoint = natural_boundaries && edit_tail > 0 &&
+                        slot.task->n_tokens() > 2*edit_tail && left <= edit_tail &&
+                        left > (int64_t) edit_tail - (int64_t) llama_n_batch(ctx_tgt) && n_tokens_cur > 0;
+                    const bool near_prompt_end = edit_checkpoint || slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
@@ -5109,9 +5652,22 @@ private:
         return true;
     }
 
+    muse_branch_plan branch;
+    muse38kn_sampling::request sample_linear_gpu;
+    muse38g::verify_batch_prep verify_batch_prepared;
+    struct muse_history_scope {
+        llama_context * target;
+        muse_history_scope(llama_context * ctx, uint64_t id) : target(id ? ctx : nullptr) {
+            if (target) muse_38g_hidraft_set_request(target, id);
+        }
+        ~muse_history_scope() {
+            if (target) muse_38g_hidraft_set_request(target, 0);
+        }
+    };
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
-    bool decode(int32_t & n_batch, int32_t off) {
+    bool decode(int32_t & n_batch, int32_t off, int64_t prompt_remaining) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
 
         metrics_pre_decode();
@@ -5142,15 +5698,457 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // One slot, only while the DFlash2 transition lattice is current.
+        // All unsupported requests retain the ordinary linear verifier.
+        static const bool branching = std::getenv("MUSE_BRANCH") &&
+                std::getenv("MUSE_BRANCH_GROUP_ATTN") && std::getenv("LLAMA_KV_ROWS_DISABLE");
+        GGML_ASSERT(!branch);
+        if (slots.size() == 1) {
+            slots[0].copy_verified_width = 0;
+            slots[0].copy_burst_start_us = 0;
+            slots[0].copy_burst_used = false;
+            slots[0].renewal_changed = false;
+            slots[0].renewal_fallback = false;
+        }
+        const bool burst_eligible = [&] {
+            if (!(muse38kn::enabled(5) || muse38kn::enabled(36)) || prompt_remaining >= 0 ||
+                    std::getenv("GGML_CUDA_DISABLE_GRAPHS") || params_base.n_parallel != 1 ||
+                    params_base.ctx_shift || slots.size() != 1 ||
+                    off != 0 || !has_output || batch.has_embd() ||
+                    !muse38kn_burst::width_ok(int(batch.size())) || batch.view.size() != batch.size() ||
+                    llama_n_ubatch(ctx_tgt) < batch.size() || !muse_gsq_fastpp() ||
+                    ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART ||
+                    ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART ||
+                    !spec || !ctx_dft || !model_dft || !batch.view.has_token() ||
+                    !common_speculative_get_synth_probs(spec.get()).empty() ||
+                    llama_model_dflash_variant(model_dft) != LLAMA_DFLASH_VARIANT_DFLASH2) return false;
+            auto & owner = slots[0];
+            if (owner.id != 0 || !owner.task || owner.state != SLOT_STATE_GENERATING || owner.spec_is_replay ||
+                    owner.task->type != SERVER_TASK_TYPE_COMPLETION || owner.prompt.tokens.has_mtmd ||
+                    owner.recovery.pending() || owner.race.active || !owner.spec_draft_q.empty() ||
+                    !common_sampler_muse_verify_device_commit(owner.smpl.get(), int(batch.size()) - 1)) return false;
+            const auto & params = owner.task->params;
+            const int64_t start = batch.view.tokens[0].pos[0];
+            if (params.sampling.temp != 0.f || params.sampling.n_probs || !params.antiprompt.empty() ||
+                    params.n_indent > 0 || params.t_max_predict_ms > 0 ||
+                    !muse38kn_burst::valid_chain(int(batch.size()), start, owner.n_remaining(),
+                            owner.spec_i_batch, owner.spec_draft, batch.view.tokens)) return false;
+            if (owner.next_copy_depth == int(batch.size()) - 1) {
+                owner.copy_burst_source = muse38kn_burst::external_copy;
+            } else if (common_speculative_used_ngram_simple(spec.get(), 0)) {
+                owner.copy_burst_source = muse38kn_burst::native_ngram;
+            } else if (common_speculative_used_dflash2(spec.get(), 0)) {
+                owner.copy_burst_source = muse38kn_burst::linear_dflash2;
+            } else {
+                return false;
+            }
+            return muse_38kn_burst_supported();
+        }();
+        const bool burst_copy = burst_eligible && slots[0].copy_burst_policy[slots[0].copy_burst_source].prefer(
+                batch.view.tokens[0].pos[0], muse38kn::validate(), int(batch.size()));
+        if (burst_eligible) {
+            slots[0].copy_burst_start_us = ggml_time_us();
+            slots[0].copy_burst_position = batch.view.tokens[0].pos[0];
+            slots[0].copy_burst_used = burst_copy;
+        }
+        muse38kn::pipeline::prediction lookahead;
+        int lookahead_rows = 0;
+        // Bound the whole allocation. The populated part of a cache can
+        // be smaller than its padded view. All tree maps use 32-bit indices.
+        // Single-sequence 32-bit row maps. Even with eight query groups,
+        // the 1M layout indexes at most 8,388,608 elements.
+        static const bool muse_large = std::getenv("MUSE_IQ2_262K") != nullptr;
+        static const bool muse_million = muse_large && std::getenv("MUSE_IQ2_1M") &&
+                std::getenv("MUSE_HOST_KV") && std::strcmp(std::getenv("MUSE_HOST_KV"),"1")==0;
+        static const uint32_t muse_tree_limit = muse_million ? 1048576 :
+            muse_large ? 262144 : std::getenv("MUSE_IQ2_LONG_BRANCH") ? 131072 : 8192;
+        static const bool allow_wide = [] {
+            const char * wide = std::getenv("MUSE_LC_38C_TREE16");
+            return muse_question::enable_38c() && wide && std::strcmp(wide, "1") == 0;
+        }();
+        if (!burst_copy && branching && llama_n_ctx(ctx_tgt) <= muse_tree_limit && off == 0 &&
+                params_base.n_parallel == 1 && slots.size() == 1 &&
+                (batch.view.size() == 8 || (allow_wide && batch.view.size() == 16)) &&
+                batch.size() == batch.view.size() &&
+                llama_n_ubatch(ctx_tgt) >= batch.view.size() && has_output && spec && ctx_dft && model_dft &&
+                llama_model_n_layer(model_tgt) == 52 && llama_model_n_embd(model_tgt) == 6656 &&
+                llama_n_seq_max(ctx_tgt) == 1 && params_base.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED &&
+                params_base.cache_type_k == params_base.cache_type_v &&
+                (params_base.cache_type_k == GGML_TYPE_Q8_0 || (muse_large && params_base.cache_type_k == GGML_TYPE_Q4_0)) &&
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && batch.view.has_token() &&
+                !batch.view.has_embd() && slots[0].id == 0 && slots[0].state == SLOT_STATE_GENERATING &&
+                slots[0].task && !slots[0].spec_is_replay && !slots[0].task->params.sampling.n_probs &&
+                slots[0].spec_i_batch.size() == batch.view.size() &&
+                slots[0].spec_draft.size()+1 == batch.view.size() &&
+                (slots[0].next_copy_depth || common_speculative_used_dflash2(spec.get(),0)) &&
+                common_speculative_get_synth_probs(spec.get()).empty() &&
+                llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
+                llama_model_dflash_selector_top_k(model_dft) == 16 &&
+                llama_vocab_n_tokens(llama_model_get_vocab(model_tgt)) == 202048) {
+            auto & req = slots[0];
+            const int size = (int) batch.view.size();
+            const llama_pos start = batch.view.tokens[0].pos[0];
+            if ((req.task->params.sampling.temp == 0.f || req.race.active) &&
+                    start > 0 && start+size+1 < (int) llama_n_ctx(ctx_tgt) &&
+                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt),0) == start-1) {
+                int requested = req.verification_rows ? req.verification_rows : muse_branch_plan::requested_rows(size);
+                if (requested > size && !muse38g::can_prepare_tree(ctx_tgt, start, requested)) requested = size;
+                const auto & j = muse38j_server::options();
+                const bool use_tree = req.eligible_38j && req.task->params.sampling.temp == 0.f &&
+                        muse38g::is_plain_tree_batch(batch.view, start, batch.view.tokens[0].id);
+                const float * lattice = nullptr;
+                if (!req.next_copy_depth) {
+                    lattice = req.pipeline.consumed();
+                    if (!lattice) lattice = llama_get_embeddings_nextn(ctx_dft);
+                }
+                const int stride = llama_model_n_embd(model_dft);
+                if (use_tree && lattice && j.pool && j.validate) {
+                    const auto counts = muse38j_pool::measure(lattice, stride, size);
+                    GGML_ASSERT(counts.valid);
+                    if (counts.active) {
+                        static thread_local unsigned seen = 0;
+                        const unsigned bit = counts.wide ? 2u : 1u;
+                        if (!(seen & bit)) {
+                            SRV_INF("Muse 38j pool validated narrow=%d wide=%d predecessors=%d\n",
+                                    counts.narrow, counts.wide, counts.predecessor_only);
+                            seen |= bit;
+                        }
+                    }
+                }
+                const unsigned features = req.next_draft.arm < 0 ? ~0u : req.next_draft.features;
+                const int64_t draft_us = muse38kn::enabled(14) && use_tree && j.budget && req.adaptive_draft_start_us
+                        ? ggml_time_us() - req.adaptive_draft_start_us : 0;
+                const muse38j::tree_round round{
+                    j.budget ? &req.verifier_budget : nullptr, start,
+                    use_tree && common_sampler_muse_reasoning(req.smpl.get()),
+                    req.second_draft.empty() ? nullptr : &req.second_draft,
+                    j.fork && (features & muse38kn::proposal_fork) ? &req.fork_history : nullptr,
+                    j.recycle && (features & muse38kn::proposal_recycle) ? &req.recycle : nullptr,
+                    req.n_remaining(), req.pipeline.device_lattice_owner(ctx_dft), draft_us,
+                };
+                req.verifier_start_us = use_tree && j.budget ? ggml_time_us() : 0;
+                if (req.next_copy_depth) {
+                    if (use_tree) branch.build_copy(batch.view.tokens[0].id, req.spec_draft);
+                } else {
+                    branch.build(lattice, stride, size, req.stats.n_gen, req.task->params.sampling.temp, req.race,
+                            llama_model_get_vocab(model_tgt), batch.view.tokens[0].id, requested, use_tree ? &round : nullptr);
+                }
+                if (muse38kn::enabled(34) && branch.built_38j && use_tree && !req.next_copy_depth &&
+                        common_sampler_muse_verify_greedy(req.smpl.get()) && req.pipeline.ready_for_probe() &&
+                        !req.recovery.pending() && !muse_38g_hidraft_available(ctx_dft)) {
+                    const auto * vocab = llama_model_get_vocab(model_tgt);
+                    lookahead = muse38kn::pipeline::predict(start, branch.width, branch.parent, branch.depth,
+                            branch.pred, branch.token, branch.score, lattice, size, stride,
+                            llama_vocab_n_tokens(vocab),
+                            [vocab](llama_token token) { return !llama_vocab_is_eog(vocab, token); });
+                    if (lookahead && int64_t(lookahead.next) + size + 1 < req.n_ctx &&
+                            (req.n_remaining() < 0 || req.n_remaining() >= lookahead.count + size)) {
+                        lookahead_rows = size;
+                    }
+                }
+                if (branch && branch.width == 16) {
+                    static const bool announced = []() {
+                        SRV_INF("%s\n", "Muse LC 16-row verification tree active");
+                        return true;
+                    }();
+                    (void) announced;
+                }
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
+        static const auto set_attention_phase = []() -> muse_question::attention_phase_fn {
+            if (!muse_question::enable_38c()) {
+                return nullptr;
+            }
+            const auto cuda = ggml_backend_reg_by_name("CUDA");
+            if (!cuda) {
+                return nullptr;
+            }
+            const auto set = reinterpret_cast<muse_question::attention_phase_fn>(
+                    ggml_backend_reg_get_proc_address(cuda, "dense_attention_phase_v1"));
+            if (!set) {
+                SRV_WRN("%s\n", "Muse LC 38c attention phase is unavailable in the CUDA backend");
+            }
+            return set;
+        }();
+        enum class refresh_mode { off, both, pages, checks, early };
+        static const auto mode = [] {
+            const char * flag = std::getenv("MUSE_LC_38C_ADAPTIVE_REFRESH");
+            if (!muse_question::enable_38c() || !flag) return refresh_mode::off;
+            if (!std::strcmp(flag, "1")) return refresh_mode::both;
+            if (!std::strcmp(flag, "early")) return refresh_mode::early;
+            if (!std::strcmp(flag, "pages")) return refresh_mode::pages;
+            if (!std::strcmp(flag, "checks")) return refresh_mode::checks;
+            return refresh_mode::off;
+        }();
+        using refresh_fn = bool (*)(uint64_t, int64_t, bool, const int32_t *, int);
+        static const auto refresh = []() -> refresh_fn {
+            if (mode == refresh_mode::off && !muse38j_server::options().refresh) return nullptr;
+            const auto cuda = ggml_backend_reg_by_name("CUDA");
+            const auto fn = cuda ? reinterpret_cast<refresh_fn>(
+                    ggml_backend_reg_get_proc_address(cuda, "dense_attention_refresh_v1")) : nullptr;
+            if (!fn) SRV_WRN("%s\n", "CUDA backend lacks adaptive attention refresh");
+            return fn;
+        }();
+        static const bool trace_refresh = [] {
+            const char * flag = std::getenv("MUSE_LC_38C_TRACE");
+            return flag && std::strcmp(flag, "1") == 0;
+        }();
+        uint64_t phase_request = 0;
+        int64_t phase_generated = 0;
+        if (set_attention_phase && !params_base.ctx_shift && slots.size() == 1 && batch.view.has_token() && !batch.view.has_embd()) {
+            const auto & slot = slots[0];
+            if (slot.task && slot.task->id >= 0 && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                    slot.task->n_tokens() > muse_question::min_context() &&
+                    (prompt_remaining >= 0 || slot.state == SLOT_STATE_GENERATING)) {
+                phase_request = uint64_t(slot.task->id) + 1;
+                phase_generated = slot.stats.n_gen;
+            }
+        }
+
+        dense_refresh::decision targeted;
+        const std::vector<int32_t> * anchors = nullptr;
+        int32_t anchor_end = 0;
+        if (refresh && phase_request && prompt_remaining < 0 && phase_generated > 0 &&
+                off == 0 && batch.size() == batch.view.size()) {
+            auto & slot = slots[0];
+            const int n = slot.task->n_tokens();
+            // handle_last_sampled_token has appended the sampled token AND
+            // draft. Only [0, n + phase_generated) is committed.
+            if (!slot.spec_is_replay && !slot.prompt.tokens.has_mtmd &&
+                    slot.prompt.tokens.size() == size_t(n + phase_generated + batch.view.size() - 1) &&
+                    batch.view.tokens[0].pos[0] == n + phase_generated - 1) {
+                if (!slot.recovery.pending()) anchor_end = batch.view.tokens[0].pos[0] + 1;
+                if (mode != refresh_mode::off) {
+                    const auto & ids = slot.prompt.tokens.get_tokens();
+                    const int64_t start = trace_refresh ? ggml_time_us() : 0;
+                    targeted = slot.refresh_policy.next(phase_request, ids.data(), n, muse_question::tail,
+                            int(phase_generated), int(batch.view.size()), mode == refresh_mode::early);
+                    if (mode == refresh_mode::pages) targeted = {};
+                    anchors = &slot.refresh_policy.anchors();
+                    if (trace_refresh && phase_generated == 1) {
+                        SRV_INF("Dense refresh index request=%llu rules=%zu elapsed_us=%lld\n",
+                                (unsigned long long)phase_request, slot.refresh_policy.count(),
+                                (long long)(ggml_time_us() - start));
+                    }
+                }
+            }
+        }
+        bool changed = false;
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            llama_batch_ext_ptr wide;
+            llama_batch_ext * rendered = nullptr;
+            if (branch) {
+                rendered = verify_batch_prepared.take(batch.view, branch.token, branch.width);
+                if (rendered) {
+                    static const bool reported = [] {
+                        SRV_INF("%s\n", "Muse 38g overlapped verification batch active");
+                        return true;
+                    }();
+                    (void) reported;
+                    if (muse38kn::enabled(18) && branch.built_38j) {
+                        static const bool next_reported = [] {
+                            SRV_INF("%s\n", "Muse 38k-next overlapped DFlash2 verifier preparation active");
+                            return true;
+                        }();
+                        (void) next_reported;
+                    }
+                }
+                if (!rendered && branch.width > batch.view.size()) {
+                    wide = muse38g::build_wide_verify_batch(ctx_tgt, batch.view, branch.token, branch.width);
+                    rendered = wide.get();
+                    if (!rendered) branch = {};
+                }
+                if (!rendered && branch && branch.width < batch.view.size()) {
+                    // Keep the logical draft length until rollback. The target sees only
+                    // the selected prefix-closed tree, never extra masked placeholder rows.
+                    GGML_ASSERT(branch.width == 8 && batch.view.size() == 16);
+                    wide.reset(llama_batch_ext_init(ctx_tgt));
+                    if (wide && muse_38g_overlap_prepare_batch(wide.get(), batch.view.tokens[0].pos[0],
+                            branch.token[0], branch.width) &&
+                            muse_38g_overlap_bind_batch(wide.get(), branch.token, branch.width)) {
+                        rendered = wide.get();
+                    } else {
+                        branch = {};
+                    }
+                }
+            }
+            muse_question::attention_phase phase(
+                    phase_request ? set_attention_phase : nullptr,
+                    phase_request, prompt_remaining, phase_generated, branch ? branch.width : batch.view.size());
+            muse38j_server::refresh_scope evidence(phase_request && prompt_remaining < 0, anchor_end);
+            if (phase_request && refresh && prompt_remaining < 0 && slots[0].recovery.pending()) {
+                refresh(phase_request, phase_generated, true, nullptr, 0);
+            } else if (targeted || (anchors && !anchors->empty() && mode != refresh_mode::checks)) {
+                changed = refresh(phase_request, phase_generated, bool(targeted),
+                        targeted ? nullptr : anchors->data(), targeted ? 0 : int(anchors->size()));
+            }
+            if (branch) {
+                const auto original = batch.view.tokens;
+                if (!rendered) {
+                    GGML_ASSERT(branch.width == batch.view.size());
+                    for (int i = 1; i < branch.width; ++i) {
+                        batch.view.tokens[i].id = branch.token[i];
+                    }
+                }
+                llama_muse_branch_begin(ctx_tgt, branch.parent, branch.width, original[0].pos[0]);
+                try {
+                    const auto & owner = slots[0];
+                    const auto & params = owner.task->params;
+                    const bool greedy = !branch.race && common_sampler_muse_verify_greedy(owner.smpl.get());
+                    bool direct_rows = true;
+                    if (owner.spec_i_batch.size() == size_t(branch.width)) {
+                        // Reduced trees are reset to the identity output map by post_decode.
+                        // For an unchanged width verify the actual map before moving any KV.
+                        for (int i = 0; i < branch.width; ++i) direct_rows &= owner.spec_i_batch[i] == i;
+                    }
+                    const bool device_commit = greedy && direct_rows && owner.eligible_38j && muse38j_server::options().gpu &&
+                            !owner.spec_is_replay && !owner.recovery.pending() &&
+                            params.antiprompt.empty() && params.n_indent <= 0 && params.t_max_predict_ms <= 0 &&
+                            (owner.n_remaining() < 0 || owner.n_remaining() >= branch.width) &&
+                            int64_t(original[0].pos[0]) + branch.width + 1 < owner.n_ctx &&
+                            common_sampler_muse_verify_device_commit(owner.smpl.get(), branch.deepest);
+                    auto verification = branch.gpu_verify.arm(branch.race, branch.width, branch.parent, branch.token,
+                            greedy, device_commit, owner.next_uses_recycle(),
+                            owner.eligible_38j && muse38j_server::options().gpu);
+                    auto sampled = branch.race && direct_rows && !owner.recovery.pending() &&
+                            !muse38e::options().block
+                            ? branch.sample_gpu.arm(ctx_tgt, owner.smpl.get(), owner.stats.n_gen, true, owner.race.key,
+                                    branch.width, branch.parent, branch.token, 16)
+                            : muse38kn_sampling::request::guard{};
+                    ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, rendered ? rendered : batch.view.get());
+                } catch (...) {
+                    llama_muse_branch_end(ctx_tgt, false);
+                    branch = {};
+                    batch.view.tokens = original;
+                    throw;
+                }
+                llama_muse_branch_end(ctx_tgt, ret == 0);
+                batch.view.tokens = original;
+                if (ret != 0) {
+                    branch = {};
+                    return;
+                }
+                // Submit the isolated draft while the target stream is still in flight.
+                if (lookahead_rows > 0 && branch.built_38j) {
+                    auto & owner = slots[0];
+                    auto & pipeline = owner.pipeline;
+                    if (pipeline.begin(uint64_t(owner.task->id) + 1, lookahead, lookahead_rows, llama_model_n_embd(model_dft)) &&
+                            muse_38kn_draft_lookahead(ctx_dft, original.front().pos[0], lookahead.next,
+                            lookahead.expected[lookahead.count - 1], lookahead_rows,
+                            pipeline.lattice.data(), pipeline.lattice.size())) {
+                        pipeline.queued();
+                    } else {
+                        pipeline.failed();
+                    }
+                }
+                if (phase_request && muse_38g_hidraft_available(ctx_dft)) {
+                    muse_history_scope history(ctx_tgt, phase_request);
+                    muse_38g_hidraft_prefetch(ctx_dft, ctx_tgt, 0, original.front().pos[0]);
+                }
+                llama_synchronize(ctx_tgt);
+                evidence.complete(true);
+                return;
+            }
+            sample_linear_gpu.clear();
+            auto sampled_linear = [&]() -> muse38kn_sampling::request::guard {
+                if (!muse38kn::enabled(20) || !has_output || slots.size() != 1 || slots[0].id != 0) return {};
+                auto & slot = slots[0];
+                if (!slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                        slot.state != SLOT_STATE_GENERATING || slot.stats.n_gen <= 0 || slot.recovery.pending() ||
+                        slot.prompt.tokens.has_mtmd || (slot.race.active && muse38e::options().block)) return {};
+                if (slot.spec_draft.empty()) {
+                    return sample_linear_gpu.arm(ctx_tgt, slot.smpl.get(), slot.stats.n_gen, slot.race.active, slot.race.key);
+                }
+
+                const auto width = slot.spec_draft.size() + 1;
+                if (!slot.race.active || slot.spec_is_replay || off != 0 ||
+                        !spec || !common_speculative_get_synth_probs(spec.get()).empty() ||
+                        width != batch.view.size() || width != slot.spec_i_batch.size() ||
+                        width > muse38kn_sampling::max_rows) return {};
+
+                int32_t parents[muse38kn_sampling::max_rows] = {};
+                llama_token input[muse38kn_sampling::max_rows] = {};
+                for (size_t i = 0; i < width; ++i) {
+                    if (slot.spec_i_batch[i] != int32_t(i)) return {};
+                    if (!i) continue;
+                    const auto token = slot.spec_draft[i-1];
+                    if (llama_vocab_is_eog(vocab, token)) return {};
+                    parents[i] = i - 1;
+                    input[i] = token;
+                }
+                return sample_linear_gpu.arm(ctx_tgt, slot.smpl.get(), slot.stats.n_gen, true, slot.race.key,
+                        int(width), parents, input);
+            }();
+            muse38kn_rounds::session renewal;
+            const muse38kn_rounds::session * history_plan = nullptr;
+            static const bool device_rounds = muse38g::flag_one("MUSE_38KN_DEVICE_ROUNDS");
+            if (burst_copy && device_rounds && muse38kn::enabled(5) && muse38kn::enabled(36) &&
+                    slots[0].lora.empty() && llama_vocab_n_tokens(vocab) == muse38kn_rounds::vocabulary) {
+                auto & owner = slots[0];
+                static std::atomic<uint64_t> next_request{1};
+                if (!owner.renewal_request || owner.renewal_task != owner.task->id) {
+                    owner.renewal_request = next_request.fetch_add(1, std::memory_order_relaxed);
+                    owner.renewal_task = owner.task->id;
+                }
+                int32_t exclude = 0;
+                const auto * suppressed = llama_vocab_get_suppress_tokens(vocab, &exclude);
+                const auto ordinary = [=](int32_t id) {
+                    return !llama_vocab_is_eog(vocab, id) && !llama_vocab_is_control(vocab, id) &&
+                            (!exclude || std::find(suppressed, suppressed + exclude, id) == suppressed + exclude);
+                };
+                if (exclude >= 0 && exclude <= muse38kn_burst::max_suppressed && (!exclude || suppressed) &&
+                        muse38kn_burst::prepare_session(renewal, owner.renewal_request,
+                                owner.prompt.tokens.get_tokens(), batch.view.tokens, ordinary)) {
+                    history_plan = &renewal;
+                }
+            }
+            muse38kn_burst::scope burst(burst_copy ? ctx_tgt : nullptr, history_plan);
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
+                if (burst_copy) {
+                    auto & owner = slots[0];
+                    owner.copy_verified_width = burst.verified_rows(int(batch.view.size()));
+                    muse38kn_rounds::receipt actual{};
+                    if (history_plan && burst.read_rounds(actual) && actual.changed) {
+                        if (muse38kn_burst::apply_replacements(renewal, actual, owner.copy_verified_width,
+                                                              owner.spec_draft, batch.view.tokens, [&] {
+                                return burst.relabel(actual, owner.copy_burst_position, owner.copy_verified_width);
+                            })) {
+                            owner.renewal_changed = true;
+                            for (int i = muse38kn_burst::rows; i < owner.copy_verified_width; ++i) {
+                                batch.tokens[i].token = actual.inputs[i];
+                            }
+                            if (muse38kn::validate()) {
+                                SLT_INF(owner, "Muse 38k-next device proposal stages=0x%x rows=%d\n",
+                                        unsigned(actual.changed), owner.copy_verified_width);
+                            }
+                        } else {
+                            // The initial eight inputs are immutable. Discard every
+                            // subsequent row with the ordinary speculative rollback.
+                            owner.copy_verified_width = muse38kn_burst::rows;
+                            owner.renewal_fallback = true;
+                            owner.renewal_request = 0;
+                            SRV_WRN("%s\n", "Muse 38k-next discarded an invalid device proposal receipt");
+                        }
+                    }
+                }
             }
+            evidence.complete(ret == 0);
         });
+        if (ret == 0 && changed) {
+            slots[0].refresh_policy.applied(targeted);
+            if (trace_refresh) {
+                SRV_INF("Dense targeted refresh request=%llu generated=%lld batch=%d match=%d ahead=%d\n",
+                        (unsigned long long)phase_request, (long long)phase_generated, int(batch.view.size()),
+                        targeted.length, targeted.ahead);
+            }
+        }
 
         if (ret != 0) {
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
@@ -5221,10 +6219,43 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
+            // In this DFlash2 model, injection projects each target position independently.
+            // Once every draft layer uses a sliding window, distant rows are unreachable by
+            // the first proposal. Keep enough rows for the earliest near-end checkpoint as well.
+            // The target still processes every row, including its full-attention layers.
+            static const bool bound_injection = std::getenv("MUSE_BOUND_INJECTION") != nullptr;
+            bool omit_injection = false;
+            if (bound_injection && !muse_38g_hidraft_available(ctx_dft) &&
+                    !has_output && ctx_dft && model_dft && params_base.n_parallel == 1 && slots.size() == 1 &&
+                    slots[0].state == SLOT_STATE_PROCESSING_PROMPT && slots[0].task &&
+                    batch.view.has_token() && !batch.view.has_embd() &&
+                    llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
+                    llama_model_n_swa(model_dft) > 1 &&
+                    llama_model_n_layer_swa(model_dft) == llama_model_n_layer(model_dft)) {
+                const auto & slot = slots[0];
+                const int64_t remain = (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens();
+                const int edit_tail = muse_edit_margin();
+                // A near-end checkpoint is taken before evaluating its batch. Its start
+                // can be one logical batch plus the final partial microbatch from the end.
+                const int64_t rollback = (int64_t) llama_n_batch(ctx_tgt) + llama_n_ubatch(ctx_tgt);
+                const int64_t keep = llama_model_n_swa(model_dft) + std::max<int64_t>(edit_tail, rollback);
+                omit_injection = remain >= keep;
+                if (omit_injection) {
+                    auto * mem = llama_get_memory(ctx_dft);
+                    if (llama_memory_seq_pos_max(mem, slot.id) >= 0) {
+                        omit_injection = llama_memory_seq_rm(mem, slot.id, -1, -1);
+                    }
+                    if (omit_injection) SLT_DBG(slot, "draft window skips %d positions\n", (int) batch.view.size());
+                }
+            }
             bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            const bool copy_pending = slots.size() == 1 &&
+                    (slots[0].next_copy_depth != 0 || slots[0].copy_burst_used);
+            if (!omit_injection && !branch && !copy_pending) {
+                queue_tasks.yield_to_queue([&]() {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                });
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
@@ -5263,6 +6294,19 @@ private:
     }
 
     void post_decode(int32_t n_batch_tokens, int32_t off) {
+        // Keep branch compaction in flight while the draft consumes its
+        // separate features and the server emits tokens. Drain before
+        // returning to operations that can clear the target memory.
+        struct branch_copy_completion {
+            llama_context * ctx;
+            bool queued = false;
+            ~branch_copy_completion() {
+                if (queued) {
+                    llama_synchronize(ctx);
+                }
+            }
+        } branch_copy{ctx_tgt};
+
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
@@ -5326,6 +6370,9 @@ private:
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                    if (muse38e::options().graft && !slot.prompt.tokens.has_mtmd) {
+                        slot.race.start_history(slot.prompt.tokens.get_tokens());
+                    }
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;
@@ -5341,12 +6388,48 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                const llama_token blocked = slot.recovery.pending() ? slot.recovery.take() : LLAMA_TOKEN_NULL;
+                muse38kn_sampling::receipt sampled{};
+                if (blocked < 0 && sample_linear_gpu.read(slot.smpl.get(), slot.stats.n_gen, sampled)) {
+                    GGML_ASSERT(sampled.count == 1 && sampled.row[0] == 0);
+                    id = sampled.token[0];
+                    if (muse38kn::validate()) {
+                        common_sampler_ptr reference(common_sampler_clone(slot.smpl.get()));
+                        const auto fallback = common_sampler_sample(reference.get(), slot.ctx_tgt, tok_idx);
+                        const auto expected = slot.race.active ? slot.race.target(reference.get(), slot.stats.n_gen, fallback)
+                                                               : fallback;
+                        GGML_ASSERT(expected == id && "Muse GPU sampling differs from the CPU sampler");
+                    }
+                    muse38kn_sampling::advance(slot.smpl.get(), 1);
+                    static const bool reported = [] {
+                        SRV_INF("%s\n", "Muse 38k-next GPU token sampling active");
+                        return true;
+                    }();
+                    (void) reported;
+                } else {
+                    id = blocked >= 0 ? common_sampler_sample_recover(slot.smpl.get(), slot.ctx_tgt, tok_idx, false, blocked)
+                                      : common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                    static const bool shared_draws = std::getenv("MUSE_BRANCH") != nullptr;
+                    if (shared_draws && slot.stats.n_gen == 0 && slot.task) {
+                        slot.race.reset(slot.task->params.sampling.seed,
+                                params_base.n_parallel == 1 && slots.size() == 1 && slot.id == 0 && ctx_dft && model_dft && spec &&
+                                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                                ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                                llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
+                                common_speculative_get_synth_probs(spec.get()).empty() &&
+                                common_sampler_muse_plain(slot.smpl.get()));
+                    }
+                    if (slot.race.active && blocked < 0) {
+                        id = slot.race.target(slot.smpl.get(), slot.stats.n_gen, id);
+                    }
+                }
             }
 
             slot.i_batch = -1;
 
             common_sampler_accept(slot.smpl.get(), id, true);
+            slot.race.append(id);
+            slot.fork_history.update(slot.stats.n_gen, id);
 
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
             const int64_t t_now = ggml_time_us();
@@ -5391,6 +6474,8 @@ private:
 
             // save the original draft size
             const size_t n_draft = slot.spec_draft.size();
+            const int actual_rows = branch ? branch.width
+                    : slot.copy_verified_width ? slot.copy_verified_width : int(n_draft + 1);
 
             GGML_ASSERT(n_draft > 0);
 
@@ -5399,7 +6484,14 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                const bool use_ckpt_tgt =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
+                // Non-recurrent models remove rejected KV cells directly. The saved
+                // sampler is consumed only on the checkpoint restore path below.
+                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -5409,27 +6501,114 @@ private:
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
-                if (!synth_probs.empty()) {
+                if (branch) {
+                    if (branch.width != int(spec_i_batch.size())) {
+                        // One slot, all rows produce output, and the tree starts at offset zero.
+                        spec_i_batch.resize(branch.width);
+                        for (int r = 0; r < branch.width; ++r) spec_i_batch[r] = r;
+                    }
+                    accepted = branch.verify(slot.smpl, slot.ctx_tgt, slot.race, slot.stats.n_gen, spec_i_batch);
+                    GGML_ASSERT(!accepted.empty() && accepted.size() <= n_draft + 1);
+                    // Log only the active execution mode, once per process.
+                    static thread_local bool reported[2] = {};
+                    if (!reported[branch.race]) {
+                        fprintf(stderr, "Muse DFlash2 grouped verification active (%s)\n", branch.race ? "sampled" : "greedy");
+                        reported[branch.race] = true;
+                    }
+                    if (!branch.device_committed &&
+                            !llama_muse_branch_commit(slot.ctx_tgt, branch.path, (int) accepted.size(), branch_copy.queued)) {
+                        throw std::runtime_error("Muse branch commit failed");
+                    }
+                    if (slot.verifier_start_us && slot.pipeline.isolated_cost()) {
+                        const bool terminal = llama_vocab_is_eog(vocab, accepted.back()) ||
+                                (slot.n_remaining() >= 0 && int(accepted.size()) >= slot.n_remaining());
+                        branch.observe_38j(ggml_time_us() - slot.verifier_start_us, int(accepted.size()), terminal);
+                    }
+                    if (slot.next_uses_recycle()) {
+                        branch.recycle_verified(slot.recycle, slot.ctx_tgt, spec_i_batch, accepted);
+                    }
+                    if (branch.width > batch.view.size()) {
+                        // A planned wide tree may still fail its layout check.
+                        // Report only rows that reached verification and commit.
+                        static thread_local bool announced[2] = {};
+                        const int shape = branch.width == 32;
+                        if (!announced[shape]) {
+                            SRV_INF("Muse 38g wide sibling verification committed (%d rows)\n", branch.width);
+                            announced[shape] = true;
+                        }
+                    }
+                    // Only this path will remain after the ordinary rollback.
+                    // Keep the insertion width stable for CUDA graph reuse.
+                    for (size_t i = 0; i < accepted.size(); ++i) {
+                        const int r = branch.path[i];
+                        batch.view.tokens[i].embd_row = r;
+                        batch.view.tokens[i].id = branch.path_input[i];
+                    }
+                    const bool trim = slot.next_copy_depth || branch.width != batch.view.size() ||
+                            muse_38g_hidraft_available(ctx_dft);
+                    branch = {};
+                    bool ok = false;
+                    queue_tasks.yield_to_queue([&]() {
+                        if (trim) {
+                            // Only the accepted path may enter the long-lived draft archive.
+                            common_batch committed(ctx_tgt);
+                            committed.tokens.assign(batch.view.tokens.begin(), batch.view.tokens.begin() + accepted.size());
+                            ok = common_speculative_process(spec.get(), committed);
+                        } else {
+                            ok = common_speculative_process(spec.get(), batch.view);
+                        }
+                    });
+                    if (!ok) {
+                        throw std::runtime_error("Muse branch cache update failed");
+                    }
+                    slot.next_copy_verified = slot.next_copy_depth != 0;
+                } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                 } else if (slot.spec_is_replay) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                } else if (slot.race.active) {
+                    muse38kn_sampling::receipt sampled{};
+                    if (sample_linear_gpu.read(slot.smpl.get(), slot.stats.n_gen, sampled)) {
+                        if (muse38kn::validate()) {
+                            common_sampler_ptr reference(common_sampler_clone(slot.smpl.get()));
+                            const auto result = slot.race.verify(reference.get(), slot.ctx_tgt, slot.stats.n_gen,
+                                    spec_i_batch, slot.spec_draft);
+                            GGML_ASSERT(result.size() == size_t(sampled.count));
+                            GGML_ASSERT(std::equal(result.begin(), result.end(), sampled.token));
+                        }
+                        muse38kn_sampling::advance(slot.smpl.get(), sampled.count);
+                        accepted.assign(sampled.token, sampled.token + sampled.count);
+                        for (const auto id : accepted) common_sampler_accept(slot.smpl.get(), id, true);
+                        static const bool reported = [] {
+                            SRV_INF("%s\n", "Muse 38k-next GPU sampled draft chain active");
+                            return true;
+                        }();
+                        (void) reported;
+                    } else {
+                        accepted = slot.race.verify(slot.smpl.get(), slot.ctx_tgt, slot.stats.n_gen, spec_i_batch, slot.spec_draft);
+                    }
+                } else if (slot.copy_burst_used && slot.copy_verified_width < int(n_draft + 1)) {
+                    // Some later target forwards were skipped by a device-side proof.
+                    // The original proposal length is still needed for KV rollback.
+                    const int checked_rows = slot.copy_verified_width;
+                    GGML_ASSERT(checked_rows >= muse38kn_burst::rows && int(spec_i_batch.size()) >= checked_rows);
+                    spec_i_batch.resize(checked_rows);
+                    const llama_tokens checked(slot.spec_draft.begin(), slot.spec_draft.begin() + checked_rows - 1);
+                    accepted = common_sampler_sample_and_accept_n_greedy(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, checked);
+                    GGML_ASSERT(!accepted.empty() && accepted.size() <= size_t(checked_rows) &&
+                            (slot.renewal_fallback || accepted.back() != slot.spec_draft[accepted.size() - 1]));
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    accepted = common_sampler_sample_and_accept_n_greedy(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -5465,7 +6644,60 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                if (!slot.next_copy_depth && slot.pipeline.isolated_cost() &&
+                        !slot.renewal_changed && !slot.renewal_fallback &&
+                        slot.adaptive_draft_depth > 0 && !slot.spec_is_replay &&
+                        common_speculative_used_dflash2(spec.get(), slot.id)) {
+                    if (muse38g::enabled("MUSE_38G_BUDGET")) {
+                        slot.adaptive_draft.verification.finish_width(actual_rows, int(accepted.size()), ggml_time_us());
+                    }
+                    const int64_t elapsed_us = ggml_time_us() - slot.adaptive_draft_start_us;
+                    // On the resident SM86 path a four-row sampled round costs nearly
+                    // as much as eight, and loses the grouped verifier. Retain short
+                    // probes when reading long histories from mapped memory.
+                    const bool short_probe = !slot.adaptive_draft_sampled ||
+                            slot.prompt.n_tokens() > muse_question::min_context();
+                    slot.adaptive_draft.observe(
+                            slot.adaptive_draft_depth, n_draft, accepted.size() - 1,
+                            slot.adaptive_draft_max, elapsed_us, short_probe);
+                    static const bool trace_adaptive = [] {
+                        const char * v = std::getenv("MUSE_LC_38C_TRACE");
+                        return v && std::strcmp(v, "1") == 0;
+                    }();
+                    static const bool trace_sampled = [] {
+                        const char * v = std::getenv("MUSE_LC_38D_TRACE");
+                        return v && std::strcmp(v, "1") == 0;
+                    }();
+                    if (slot.adaptive_draft_sampled && (trace_adaptive || trace_sampled)) {
+                        SLT_INF(slot, "Muse 38d sampled DFlash depth=%d drafted=%zu accepted=%zu round_us=%" PRId64 "\n",
+                                slot.adaptive_draft_depth, n_draft, accepted.size() - 1, elapsed_us);
+                    } else if (trace_adaptive) {
+                        SLT_INF(slot, "Muse LC adaptive DFlash depth=%d drafted=%zu accepted=%zu round_us=%" PRId64 "\n",
+                                slot.adaptive_draft_depth, n_draft, accepted.size() - 1, elapsed_us);
+                    }
+                }
+
+                if ((slot.next_copy_depth || slot.copy_burst_used) && !slot.next_copy_verified) {
+                    GGML_ASSERT(!accepted.empty() && accepted.size() <= size_t(batch.view.size()));
+                    common_batch committed(ctx_tgt);
+                    committed.tokens.assign(batch.view.tokens.begin(), batch.view.tokens.begin() + accepted.size());
+                    bool ok = false;
+                    queue_tasks.yield_to_queue([&]() {
+                        ok = common_speculative_process(spec.get(), committed);
+                    });
+                    if (!ok) throw std::runtime_error("Muse verified prefix injection failed");
+                }
+                if (slot.next_copy_depth || slot.renewal_changed || slot.renewal_fallback) {
+                    common_speculative_accept_external(spec.get(), slot.id, accepted.size() - 1);
+                    slot.next_copy_verified = slot.next_copy_depth != 0;
+                } else {
+                    common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                }
+                if (slot.copy_burst_start_us && !llama_vocab_is_eog(vocab, accepted.back())) {
+                    slot.copy_burst_policy[slot.copy_burst_source].observe(
+                            slot.copy_burst_position, slot.copy_burst_used, int(accepted.size()),
+                            ggml_time_us() - slot.copy_burst_start_us, int(n_draft + 1));
+                }
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -5497,6 +6729,9 @@ private:
             slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
 
             slot.sampled = ids.back(); // last accepted token
+            if (muse38kn::enabled(34)) {
+                slot.pipeline.finish(uint64_t(slot.task->id) + 1, slot.prompt.tokens.pos_next(), ids.data(), ids.size());
+            }
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
@@ -5513,6 +6748,8 @@ private:
                     populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
                 }
 
+                slot.race.append(ids[i]);
+                slot.fork_history.update(slot.stats.n_gen, ids[i]);
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
@@ -5524,6 +6761,23 @@ private:
                 }
             }
 
+            if (slot.pipeline.isolated_cost() && !slot.renewal_changed && !slot.renewal_fallback &&
+                    (slot.next_copy_verified || slot.next_draft.arm >= 0)) {
+                const int64_t elapsed_us = ggml_time_us() - slot.adaptive_draft_start_us;
+                const int committed = int(ids.size());
+                if (slot.next_copy_verified) {
+                    slot.copy_policy.observe(committed, slot.next_copy_depth, elapsed_us,
+                                             slot.round_scheduler.reference_rate(slot.next_draft));
+                } else if (n_draft == size_t(slot.next_draft.depth) &&
+                           common_speculative_used_dflash2(spec.get(), slot.id)) {
+                    slot.round_scheduler.observe(slot.next_draft, elapsed_us, committed);
+                }
+                if (muse38kn::validate()) {
+                    const auto & choice = slot.next_draft;
+                    SLT_INF(slot, "Muse 38k-next round arm=%d region=%d draft=%zu rows=%d optional=%u copy=%d commits=%d elapsed_us=%" PRId64 "\n",
+                            choice.arm, choice.region, n_draft, actual_rows, choice.features, slot.next_copy_depth, committed, elapsed_us);
+                }
+            }
             slot.print_timings_tg();
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());

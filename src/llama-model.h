@@ -1018,6 +1018,9 @@ struct llama_model {
     };
     std::vector<mapping> get_mappings() const;
 
+    // Ordered file identities for shared KV snapshots.
+    std::vector<uint64_t> muse_shared_snapshot_model;
+
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
 

@@ -1,4 +1,6 @@
 #include "llama-model-loader.h"
+#include "../ggml/src/muse-38kn.h"
+#include "../ggml/src/muse-38kn-selector.h"
 
 #include "ggml-alloc.h"
 #include "ggml.h"
@@ -1424,6 +1426,27 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
             if (!buft) {
                 throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
+            }
+        }
+
+        if (muse38kn::enabled(12) && !no_alloc && tn.arch == LLM_ARCH_DFLASH &&
+                (tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_PREV || tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_NEXT) &&
+                t_meta->ne[0] == muse38kn::selector::rank && ggml_backend_buft_is_host(buft) &&
+                (t_meta->type == GGML_TYPE_BF16 || t_meta->type == GGML_TYPE_F16 || t_meta->type == GGML_TYPE_F32)) {
+            using find_selector_buft = ggml_backend_buffer_type_t (*)(ggml_backend_buffer_type_t);
+            for (const auto & entry : *buft_list) {
+                auto * device = entry.first;
+                if (!device || ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    continue;
+                }
+                auto * reg = ggml_backend_dev_backend_reg(device);
+                auto find = reinterpret_cast<find_selector_buft>(reg
+                        ? ggml_backend_reg_get_proc_address(reg, muse38kn::selector::buffer_symbol) : nullptr);
+                auto * mapped = find ? find(ggml_backend_dev_buffer_type(device)) : nullptr;
+                if (mapped) {
+                    buft = mapped;
+                    break;
+                }
             }
         }
 

@@ -4,6 +4,7 @@
 #include "common.h"
 
 struct common_speculative;
+namespace muse38kn::pipeline { struct state; }
 
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
@@ -79,6 +80,33 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    int32_t dflash2_max = 0;
+    bool dflash2_resize_block = false;
+    bool dflash2_ladder = false;
+    bool fixed_prefix = false; // source prompt has not changed since begin()
+
+    // Final question region for DFlash2 attention calibration.
+    llama_pos dflash2_question = -1;
+    llama_pos dflash2_prompt_end = -1;
+
+    // Optional alternate greedy path from a separate DFlash2 noise pass.
+    llama_tokens * dflash2_second = nullptr;
+
+    // Called synchronously after DFlash2 submits the noise block and before reading its lattice.
+    void (*dflash2_enqueued)(void *, llama_pos, llama_token, int32_t) = nullptr;
+    void * dflash2_enqueued_data = nullptr;
+    bool dflash2_enqueued_preserve_policy = false;
+
+    muse38kn::pipeline::state * dflash2_pipeline = nullptr;
+
+    // Optional verified-copy proposal after wider native n-gram matches.
+    llama_tokens * dflash2_copy = nullptr;
+    int * dflash2_copy_depth = nullptr;
+
+    bool dflash2_legacy_overlap() const {
+        return dflash2_enqueued && !dflash2_enqueued_preserve_policy;
+    }
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -92,12 +120,20 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
+// True when the active draft is from the current DFlash2 lattice.
+bool common_speculative_used_dflash2(const common_speculative * spec, llama_seq_id seq_id);
+bool common_speculative_used_ngram_simple(const common_speculative * spec, llama_seq_id seq_id);
+
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+
+// Report target-verified proposals made outside the registered drafters.
+void common_speculative_accept_external(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+void common_speculative_clear_saved_state(common_speculative * spec, llama_seq_id seq_id);
 
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);

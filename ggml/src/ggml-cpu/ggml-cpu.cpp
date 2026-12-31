@@ -4,6 +4,7 @@
 #include "repack.h"
 #include "traits.h"
 #include "ggml-impl.h"
+#include "../muse-38i-mask.h"
 #include "amx/amx.h"
 
 #include <cctype>
@@ -423,6 +424,10 @@ static ggml_backend_buffer_t ggml_backend_cpu_device_buffer_from_host_ptr(ggml_b
 }
 
 static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    // A compact causal descriptor is interpreted by the Muse CUDA path.
+    if (op->op == GGML_OP_FLASH_ATTN_EXT && (op->op_params[10] & muse38i::compact_mask_flag)) {
+        return false;
+    }
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
 
