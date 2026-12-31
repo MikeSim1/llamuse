@@ -233,7 +233,7 @@ static void compare(ggml_backend_cuda_context & ctx, const ggml_tensor * output,
 // physical page once, carry unnormalized states across strips, then merge.
 // The staging area is the existing dense output tail, shared with the sparse
 // path. No per-round or context-sized allocation is introduced.
-static bool muse_38j_dense_verify(ggml_backend_cuda_context & ctx, ggml_tensor * dst, size_t prompt_bytes = 0) {
+static bool muse_38j_dense_verify(ggml_backend_cuda_context & ctx, ggml_tensor * dst, size_t prompt_bytes) {
     using namespace muse38j_paged;
     const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * mask = dst->src[3];
     const bool tree = ggml_cuda_muse_38j_has_tree_mask(dst);
