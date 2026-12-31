@@ -1,6 +1,8 @@
 #pragma once
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include <cuda_runtime.h>
+#endif
 
 #include <cstddef>
 

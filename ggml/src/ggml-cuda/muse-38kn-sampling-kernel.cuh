@@ -2,7 +2,9 @@
 
 #include "../muse-38kn-sampling-math.h"
 #include <cub/block/block_radix_sort.cuh>
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include <cuda_runtime.h>
+#endif
 #include <math_constants.h>
 
 namespace muse38kn_sampling {

@@ -1,6 +1,8 @@
 #pragma once
 #include "interface.h"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include <cuda_runtime.h>
+#endif
 #include <cstddef>
 
 namespace muse_verify {

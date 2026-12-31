@@ -32,7 +32,9 @@ inline Packed pack(const Q4 *src,int K,int M,bool encoded,bool verify=false) {
         ext=(u32*)(dest+16384+nt*(4+1920));
     }
     u8 *tiles=encoded?dest+16384:dest;
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) num_threads(6)
+#endif
     for(int it=0;it<nt;it++){
         const Q4 *src0=src+(it/nk)*16*nk+it%nk;
         u8 *out=tiles+(size_t)it*(encoded?1920:2144);

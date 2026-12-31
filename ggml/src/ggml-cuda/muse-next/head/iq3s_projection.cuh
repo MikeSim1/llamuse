@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cuda_fp16.h>
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <array>

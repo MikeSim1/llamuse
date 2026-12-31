@@ -16,7 +16,9 @@ void upload(const void *src,void *dst,int K,int M,int kind,size_t capacity,const
             const auto * in=static_cast<const muse_iq::QK *>(src);
             std::vector<uint32_t> buf(capacity/4);
             std::atomic<bool> bad(false);
+#ifdef _OPENMP
             #pragma omp parallel for schedule(static) num_threads(6)
+#endif
             for (int tile=0;tile<(M/16)*nk;tile++) {
                 auto * h=buf.data()+536*tile;
                 const auto * b=in+(tile/nk)*16*nk+(tile%nk);

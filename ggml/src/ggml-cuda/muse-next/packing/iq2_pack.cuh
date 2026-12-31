@@ -2,7 +2,9 @@
 
 #include "iq2_pack.hpp"
 #include <cuda_fp16.h>
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include <cuda_runtime.h>
+#endif
 #include <cmath>
 
 namespace muse_iq2_pack {

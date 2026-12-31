@@ -1599,6 +1599,9 @@ void llama_batch_ext_clear(llama_batch_ext * batch) {
 
 // The overlap path owns a separate text-only batch. Reuse its sequence and
 // output metadata, and patch the actual token IDs once the tree is known.
+extern "C" LLAMA_API bool muse_38g_overlap_prepare_batch(llama_batch_ext * batch, llama_pos pos0, llama_token anchor, int32_t width);
+extern "C" LLAMA_API bool muse_38g_overlap_bind_batch(llama_batch_ext * batch, const llama_token * tokens, int32_t width);
+
 extern "C" LLAMA_API bool muse_38g_overlap_prepare_batch(
         llama_batch_ext * batch, llama_pos first, llama_token anchor, int32_t count) {
     return muse38g::prepare_verify_batch(batch, first, anchor, count);

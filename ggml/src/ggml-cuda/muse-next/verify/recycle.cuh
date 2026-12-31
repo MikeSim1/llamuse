@@ -3,7 +3,9 @@
 #include "interface.h"
 #include "muse-38j-recycle-wire.h"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include <cuda_runtime.h>
+#endif
 #include <math_constants.h>
 #include <cstddef>
 

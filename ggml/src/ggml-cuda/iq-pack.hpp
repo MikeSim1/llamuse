@@ -21,7 +21,9 @@ static_assert(sizeof(I3)==110);
 inline void pack3(const I3 *src,U *out,int K,int M){
     if(K<=0 || M<=0 || K%256 || M%16) throw std::runtime_error("IQ3_S dimensions");
     const int nk=K/256;
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) num_threads(6)
+#endif
     for(int i=0;i<M/16*nk;i++){
         U *h=out+440*i;
         const I3 *b=src+(i/nk)*16*nk+(i%nk);

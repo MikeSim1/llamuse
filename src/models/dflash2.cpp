@@ -97,7 +97,7 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
         hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32) {
         ggml_tensor * args[] = { hidden, dynamic, base };
         ggml_tensor * fused = ggml_custom_4d(ctx0, GGML_TYPE_F32, hidden_size, n_tokens, 1, 1,
-                args, 3, nullptr, GGML_N_TASKS_MAX, (void *) "ggml_internal_muse_dflash_conv2");
+                args, 3, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_muse_dflash_conv2"));
         fused->op_params[GGML_INTERNAL_OP_PARAMS] = side;
         return fused;
     }
@@ -246,6 +246,9 @@ void dflash2_sample_candidates(ggml_tensor * dst, int ith, int nth, void *) {
 }
 
 } // namespace
+
+extern "C" LLAMA_API void muse_38e_set_selector(llama_context * ctx, uint64_t key, int pos, float temp, int keep);
+extern "C" LLAMA_API void muse_38j_set_selector(llama_context * ctx, bool greedy);
 
 extern "C" LLAMA_API void muse_38e_set_selector(llama_context * ctx, uint64_t key, int pos, float temp, int keep) {
     dflash2_request = ctx && pos >= 0 ? dflash2_selector_request{
@@ -481,14 +484,14 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         ggml_set_name(pool_input->expand, "muse_38j_pool_expand");
         ggml_tensor * top_k_args[] = {res->t_logits, packed, pool_input->expand};
         auto * shortlist = ggml_custom_4d(ctx0, GGML_TYPE_F32, muse38j_pool::shortlist_values, block_size, 1, 1,
-                top_k_args, 3, nullptr, GGML_N_TASKS_MAX, (void *) "ggml_internal_muse_38j_pool_top_k");
+                top_k_args, 3, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_muse_38j_pool_top_k"));
         auto * pool_gate = ggml_is_contiguous(gate) ? gate : ggml_cont(ctx0, gate);
         ggml_tensor * score_args[] = {
             packed, shortlist, pool_gate, anchor_ids, model.dflash_selector_prev, model.dflash_selector_next,
         };
         auto * pooled = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, block_size, 1, 1, score_args, 6,
                 pool_scores_host ? muse38j_pool::dflash2_pool_scores_host : nullptr, GGML_N_TASKS_MAX,
-                pool_scores_host ? nullptr : (void *) "ggml_internal_muse_38j_pool_scores");
+                pool_scores_host ? nullptr : const_cast<char *>("ggml_internal_muse_38j_pool_scores"));
         if (ggml_backend_supports_op(pool_head_backend, shortlist) &&
                 ggml_backend_supports_op(pool_score_backend, pooled)) {
             const float cap = hparams.dflash_softcap_post ? hparams.f_final_logit_softcapping : 0.0f;

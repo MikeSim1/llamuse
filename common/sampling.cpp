@@ -376,7 +376,7 @@ bool common_sampler_muse_reasoning(const common_sampler * smpl) {
 // each contain a score at least as large as the smallest bucket maximum.
 // The second pass keeps all ties and the real top-k stage still gets
 // identical scores and order. Restrict the scan to the plain CPU sampler.
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && defined(__AVX2__)
 static bool muse_candidates(const float * x,int n,int k,std::vector<llama_token_data> & out) {
     if (n < 256 || n%64 || k<1 || k>64) return false;
     __m256 hi[8];
@@ -468,7 +468,7 @@ static bool muse_small_k(common_sampler * smpl,llama_context * ctx,const llama_v
 }
 
 static bool muse_topk_row(common_sampler * smpl,const llama_vocab * vocab,const float * logits) {
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && defined(__AVX2__)
     if (!ggml_cpu_has_avx2() || !muse_plain_sampler(smpl,false) ||
             (smpl->rbudget && common_reasoning_budget_get_state(smpl->rbudget)==REASONING_BUDGET_FORCING)) {
         return false;
@@ -1085,7 +1085,7 @@ static llama_token muse_verify_greedy_row(common_sampler * smpl, llama_context *
     if (proposed == LLAMA_TOKEN_NULL && !muse_small_k(smpl,ctx,vocab,idx,&id)) {
         const auto * logits = llama_get_logits_ith(ctx, idx);
         if (!logits) return LLAMA_TOKEN_NULL;
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && defined(__AVX2__)
         if (ggml_cpu_has_avx2()) {
             id = muse_logits::unique_max_avx2(logits, n_vocab);
         } else

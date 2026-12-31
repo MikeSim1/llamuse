@@ -4,7 +4,9 @@
 #include "../muse-38kn.h"
 
 #include <cuda/atomic>
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include <cuda_runtime.h>
+#endif
 
 namespace muse38j_tree_cuda {
 

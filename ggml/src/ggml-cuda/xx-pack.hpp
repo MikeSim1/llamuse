@@ -10,7 +10,9 @@ static_assert(sizeof(IXX)==98);
 inline void packxx(const IXX *src,U *out,int K,int M){
     if(K<=0||M<=0||K%256||M%16)throw std::runtime_error("IQ3_XXS dimensions");
     int nk=K/256;
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) num_threads(6)
+#endif
     for(int i=0;i<M/16*nk;i++){
         U *h=out+392*i;
         const IXX *b=src+(i/nk)*16*nk+(i%nk);

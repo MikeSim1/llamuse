@@ -3,7 +3,7 @@
 #include <cmath>
 #include <limits>
 
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
@@ -27,7 +27,7 @@ inline int unique_max_scalar(const float * logits, int count) {
     return index;
 }
 
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && defined(__AVX2__)
 inline int unique_max_avx2(const float * logits, int count) {
     __m256 maxima = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
     __m256 invalid = _mm256_setzero_ps();

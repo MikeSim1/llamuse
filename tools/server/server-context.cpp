@@ -5716,7 +5716,7 @@ private:
                     params_base.ctx_shift || slots.size() != 1 ||
                     off != 0 || !has_output || batch.has_embd() ||
                     !muse38kn_burst::width_ok(int(batch.size())) || batch.view.size() != batch.size() ||
-                    llama_n_ubatch(ctx_tgt) < batch.size() || !muse_gsq_fastpp() ||
+                    int32_t(llama_n_ubatch(ctx_tgt)) < batch.size() || !muse_gsq_fastpp() ||
                     ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART ||
                     ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART ||
                     !spec || !ctx_dft || !model_dft || !batch.view.has_token() ||
@@ -5770,7 +5770,7 @@ private:
                 params_base.n_parallel == 1 && slots.size() == 1 &&
                 (batch.view.size() == 8 || (allow_wide && batch.view.size() == 16)) &&
                 batch.size() == batch.view.size() &&
-                llama_n_ubatch(ctx_tgt) >= batch.view.size() && has_output && spec && ctx_dft && model_dft &&
+                int32_t(llama_n_ubatch(ctx_tgt)) >= batch.view.size() && has_output && spec && ctx_dft && model_dft &&
                 llama_model_n_layer(model_tgt) == 52 && llama_model_n_embd(model_tgt) == 6656 &&
                 llama_n_seq_max(ctx_tgt) == 1 && params_base.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED &&
                 params_base.cache_type_k == params_base.cache_type_v &&
@@ -5779,8 +5779,8 @@ private:
                 ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && batch.view.has_token() &&
                 !batch.view.has_embd() && slots[0].id == 0 && slots[0].state == SLOT_STATE_GENERATING &&
                 slots[0].task && !slots[0].spec_is_replay && !slots[0].task->params.sampling.n_probs &&
-                slots[0].spec_i_batch.size() == batch.view.size() &&
-                slots[0].spec_draft.size()+1 == batch.view.size() &&
+                int32_t(slots[0].spec_i_batch.size()) == batch.view.size() &&
+                int32_t(slots[0].spec_draft.size()+1) == batch.view.size() &&
                 (slots[0].next_copy_depth || common_speculative_used_dflash2(spec.get(),0)) &&
                 common_speculative_get_synth_probs(spec.get()).empty() &&
                 llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
@@ -6068,7 +6068,7 @@ private:
                 const auto width = slot.spec_draft.size() + 1;
                 if (!slot.race.active || slot.spec_is_replay || off != 0 ||
                         !spec || !common_speculative_get_synth_probs(spec.get()).empty() ||
-                        width != batch.view.size() || width != slot.spec_i_batch.size() ||
+                        int32_t(width) != batch.view.size() || width != slot.spec_i_batch.size() ||
                         width > muse38kn_sampling::max_rows) return {};
 
                 int32_t parents[muse38kn_sampling::max_rows] = {};

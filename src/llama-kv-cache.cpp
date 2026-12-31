@@ -4476,7 +4476,7 @@ void llama_kv_cache_context::set_input_muse38i_prefill(ggml_tensor * dst, const 
                 dst->ne[0] == ubatch.n_tokens && ggml_is_contiguous(dst) &&
                 ggml_backend_buffer_is_host(dst->buffer));
     const llama_pos end = ubatch.pos[ubatch.n_tokens - 1] + 1;
-    GGML_ASSERT(end > 0 && uint32_t(end) <= n_kv && kv->muse38i_identity_prefix(uint32_t(end)));
+    GGML_ASSERT(end > 0 && end <= n_kv && kv->muse38i_identity_prefix(uint32_t(end)));
     ggml_backend_tensor_set(dst, ubatch.pos, 0, sizeof(int32_t)*ubatch.n_tokens);
 }
 

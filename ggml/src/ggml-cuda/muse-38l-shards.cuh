@@ -3,7 +3,9 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>

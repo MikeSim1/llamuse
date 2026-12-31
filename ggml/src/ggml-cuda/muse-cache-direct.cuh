@@ -396,7 +396,7 @@ static void muse_kv_copy_both(ggml_backend_cuda_context & ctx,ggml_tensor * dst)
     }
 }
 
-static bool muse_38j_dense_verify(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+static bool muse_38j_dense_verify(ggml_backend_cuda_context & ctx, ggml_tensor * dst, size_t prompt_bytes = 0);
 
 static void muse_kv_direct(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     static thread_local bool noted[2]={false,false};

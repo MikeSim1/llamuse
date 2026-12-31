@@ -4776,7 +4776,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
                     auto * in=ggml_new_tensor_2d(ctx0,GGML_TYPE_I32,2*width,groups);
                     ggml_tensor * args[]={in};
                     auto * out=ggml_custom_4d(ctx0,GGML_TYPE_I32,keys,groups,1,1,args,1,
-                        nullptr,GGML_N_TASKS_MAX,(void *)"ggml_internal_muse_group_keys");
+                        nullptr,GGML_N_TASKS_MAX,const_cast<char *>("ggml_internal_muse_group_keys"));
                     if (ggml_backend_dev_supports_op(dev,out)) {
                         ggml_set_input(in);
                         ggml_set_name(in,"muse_tree_changes");

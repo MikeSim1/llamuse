@@ -2,7 +2,9 @@
 
 #include "muse-38kn-rounds.h"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include <cuda_runtime.h>
+#endif
 
 namespace muse38kn_rounds {
 

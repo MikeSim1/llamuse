@@ -67,6 +67,7 @@ ggml_muse_38j_lattice_capture_fn muse38j_lattice_capture() {
 }
 }
 
+extern "C" LLAMA_API void muse_38j_lattice_scope(llama_context * draft);
 extern "C" LLAMA_API void muse_38j_lattice_scope(llama_context * draft) {
     muse38j_lattice_owner = draft;
     if (draft) {
@@ -1752,6 +1753,7 @@ int32_t llama_context::muse_greedy_ith(int i) {
     return muse_greedy.winner(i);
 }
 
+extern "C" LLAMA_API int32_t muse_38kn_greedy_ith(llama_context * ctx, int i);
 extern "C" LLAMA_API int32_t muse_38kn_greedy_ith(llama_context * ctx, int i) {
     return ctx ? ctx->muse_greedy_ith(i) : LLAMA_TOKEN_NULL;
 }
@@ -3213,6 +3215,12 @@ thread_local llama_context * muse_burst_owner = nullptr;
 thread_local const muse38kn_rounds::session * muse_burst_history = nullptr;
 }
 
+extern "C" LLAMA_API bool muse_38kn_burst_supported();
+extern "C" LLAMA_API bool muse_38kn_burst_scope(llama_context * owner, const muse38kn_rounds::session * config);
+extern "C" LLAMA_API bool muse_38kn_burst_receipt(llama_context * owner, muse38kn_rounds::receipt * out);
+extern "C" LLAMA_API bool muse_38kn_burst_relabel(llama_context * owner, const muse38kn_rounds::receipt * result, llama_pos start, int accepted);
+extern "C" LLAMA_API int muse_38kn_burst_rows(llama_context * owner);
+
 extern "C" LLAMA_API bool muse_38kn_burst_supported() {
     const auto & ops = muse_burst_backend();
     return ops.begin && ops.reset && ops.read;
@@ -3802,7 +3810,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 static const bool commit = muse38g::enabled("MUSE_38G_COMMIT");
                 static const bool gpu_commit = muse38g::flag_one("MUSE_38J") && muse38g::flag_one("MUSE_38J_GPU");
                 if ((commit || gpu_commit) && muse_branches.owner==this &&
-                        n_outputs_prev==0 && n_outputs==n_outputs_all && n_outputs==muse_branches.width &&
+                        n_outputs_prev==0 && n_outputs==n_outputs_all && int(n_outputs)==muse_branches.width &&
                         n_vocab==muse_verify::vocabulary && sampling.samplers.empty() &&
                         ggml_is_contiguous(t_logits)) {
                     static const auto submit=[]() -> muse_verify::defer {

@@ -77,7 +77,9 @@ inline bool relayout(const layout & map, const void * input, void * output, size
     const auto * src = static_cast<const uint8_t *>(input);
     auto * dst = static_cast<uint8_t *>(output);
     const int strips = map.units / map.grouped;
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) if(map.rows >= 1024) num_threads(6)
+#endif
     for (int tile = 0; tile < map.rows / tile_rows; ++tile) {
         for (int strip = 0; strip < strips; ++strip) {
             for (int lane = 0; lane < tile_rows; ++lane) {
