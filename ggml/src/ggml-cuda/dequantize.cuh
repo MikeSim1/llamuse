@@ -337,14 +337,14 @@ static __device__ __forceinline__ void dequantize_iq2_xxs(const void * vx, const
     }
 }
 
-template<typename dst_t>
+template<typename dst_t, bool local = false>
 static __device__ __forceinline__ void dequantize_iq2_xs(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
 
     const block_iq2_xs * x = (const block_iq2_xs *) vx;
 
     const int64_t il = tid/8; // 0...3
     const int64_t ib = tid%8; // 0...7
-    dst_t * y = yy + 32*ib + 8*il;
+    dst_t * y = local ? yy : yy + 32*ib + 8*il;
     const uint16_t * q2 = x[ibs].qs + 4*ib;
     const uint8_t  * grid = (const uint8_t *)(iq2xs_grid + (q2[il] & 511));
     const float d = (float)x[ibs].d * (0.5f + ((x[ibs].scales[ib] >> 4*(il/2)) & 0xf)) * 0.25f;
@@ -429,14 +429,14 @@ static __device__ __forceinline__ void dequantize_iq1_s(const void * vx, const i
     }
 }
 
-template<typename dst_t>
+template<typename dst_t, bool local = false>
 static __device__ __forceinline__ void dequantize_iq1_m(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
 
     const block_iq1_m * x = (const block_iq1_m  *) vx;
 
     const int64_t il = tid/8; // 0...3
     const int64_t ib = tid%8; // 0...7
-    dst_t * y = yy + 32*ib + 8*il;
+    dst_t * y = local ? yy : yy + 32*ib + 8*il;
     const uint16_t * sc = (const uint16_t *)x[ibs].scales;
     iq1m_scale_t scale;
     scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);

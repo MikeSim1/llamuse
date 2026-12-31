@@ -63,6 +63,15 @@ LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
 LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
 
+// Temporarily map one ordinary Muse token batch onto a topological tree.
+LLAMA_API void llama_muse_branch_begin(llama_context * ctx, const int * parent, int n, llama_pos start);
+LLAMA_API void llama_muse_branch_end(llama_context * ctx, bool ok);
+LLAMA_API bool llama_muse_deferred_logits(const llama_context * ctx);
+LLAMA_API bool llama_muse_branch_commit(llama_context * ctx, const int * path, int count, bool & queued);
+LLAMA_API bool llama_muse_branch_finish_device(llama_context * ctx, const int * path, int count);
+LLAMA_API bool llama_muse_dist_uniform(llama_sampler * chain, bool advance, double & uniform);
+LLAMA_API int llama_muse_penalty_history(llama_sampler * chain, llama_token * out, int capacity, int & window);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,

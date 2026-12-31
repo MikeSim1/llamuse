@@ -5,8 +5,18 @@
 #include "ggml-cpp.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
+#include "muse-38g.h"
+#include "muse-hidraft.h"
+#include "muse-38i-draft.h"
+#include "muse-38kn-pipeline.h"
+#include "muse-38kn-copy-policy.h"
+#include "muse-38i-draft-policy.h"
+#include "muse-38j-draft-policy.h"
+#include "muse-38kn-draft-imatrix.h"
+#include "../ggml/src/muse-fastpp.h" 
 #include "log.h"
 #include "ngram-cache.h"
+#include "draft-prefix-index.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
@@ -217,6 +227,7 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+    virtual void clear_saved_state(llama_seq_id /*seq_id*/) {}
 };
 
 struct common_speculative_impl_draft_dfly final : public common_speculative_impl {
@@ -1021,6 +1032,12 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         return true;
     }
 
+    void clear_saved_state(llama_seq_id seq_id) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            pending_pos_last[seq_id] = -1;
+        }
+    }
+
     void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
         if (!need_boundary_stash()) {
             return;
@@ -1301,6 +1318,7 @@ public:
         auto * ctx_dft = this->params.ctx_dft;
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+        const bool archive_hidraft = n_seq == 1 && muse_38g_hidraft_available(ctx_dft);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
@@ -1316,7 +1334,7 @@ public:
             }
 
             int32_t start_offset = 0;
-            if (swa_bound > 0) {
+            if (swa_bound > 0 && !archive_hidraft) {
                 const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
                 start_offset = n_rows;
                 while (start_offset > 0 &&
@@ -1334,6 +1352,16 @@ public:
             for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
+                const auto archive_injection = [&] {
+                    if (archive_hidraft && has_tokens) {
+                        const llama_pos first = batch_inject.tokens.front().pos[0];
+                        const llama_pos last = batch_inject.tokens.back().pos[0];
+                        if (first >= 0 && last < INT32_MAX && int64_t(last) - first + 1 == n_chunk) {
+                            muse_38g_hidraft_archive(ctx_dft, seq_id, first, last + 1);
+                        }
+                    }
+                };
+
                 if (use_dev_features) {
                     // the features are the target batch rows in the target's device buffer
                     batch_inject.clear();
@@ -1341,7 +1369,9 @@ public:
                         const int32_t   row        = i_batch_beg[seq_id] + offset + i;
                         const llama_pos p          = batch_in.tokens[row].pos[0];
                         const llama_pos pos_arr[4] = { p, p, p, 0 };
-                        batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+                        // A retained tree path may reference nonconsecutive feature rows.
+                        const int32_t source_row = batch_in.tokens[row].embd_row;
+                        batch_inject.add_embd_row(has_tokens && source_row >= 0 ? source_row : row, pos_arr, seq_id, false);
                     }
 
                     const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
@@ -1350,6 +1380,7 @@ public:
                                 __func__, rc, (int) n_chunk, (int) offset);
                         return false;
                     }
+                    archive_injection();
                     store_context_features(seq_id, n_chunk);
                     continue;
                 }
@@ -1364,7 +1395,9 @@ public:
                     }
                     for (int32_t i = 0; i < n_chunk; ++i) {
                         float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
+                        const int32_t row = i_batch_beg[seq_id] + offset + i;
+                        const int32_t source_row = batch_in.tokens[row].embd_row;
+                        const float * src = layer + (size_t) (has_tokens && source_row >= 0 ? source_row : row) * n_embd_tgt;
                         std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
                     }
                 }
@@ -1381,6 +1414,7 @@ public:
                             __func__, rc, (int) n_chunk, (int) offset);
                     return false;
                 }
+                archive_injection();
                 store_context_features(seq_id, n_chunk);
             }
         }
@@ -1751,6 +1785,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
+    muse38i::draft::policy question_alignment;
+    std::vector<float> alternate_lattice;
+    llama_pos last_second_anchor = -1;
+    uint64_t second_passes = 0;
+    uint64_t second_distinct = 0;
 
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
@@ -1773,8 +1812,68 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
         }
+        if (n_seq == 1 && seq_id == 0) {
+            question_alignment = {};
+            last_second_anchor = -1;
+            second_passes = 0;
+            second_distinct = 0;
+        }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    void draft_second(common_speculative_draft_params & dp, const float * primary, int32_t block_tokens,
+            int32_t n_predict, int primary_question) {
+        static const bool enabled = muse_gsq_fastpp() && muse38g::flag_one("MUSE_38J") &&
+                muse38g::flag_one("MUSE_38J_SECOND");
+        if (!enabled || !dp.dflash2_second || dp.temp != 0.f || dp.result_q || dp.dflash2_legacy_overlap() ||
+                selector_top_k != 16 || (block_tokens != 8 && block_tokens != 16) ||
+                !muse38i::draft::eligible(dp.pos0, dp.dflash2_prompt_end, dp.dflash2_question) ||
+                (last_second_anchor >= 0 && dp.pos0 - last_second_anchor < 8)) {
+            return;
+        }
+
+        int32_t width = std::min(n_predict, int32_t(dp.result->size()));
+        if (dp.n_max > 0) width = std::min(width, dp.n_max);
+        if (!muse38j::draft::uncertain_fork(primary, n_embd_dec, selector_top_k, width)) return;
+
+        // The alternative toggles between the native and question-emphasized histories.
+        const float other_bias = primary_question >= 0 ? 0.f : muse38i::draft::old_history_bias;
+        const auto n_values = size_t(block_tokens) * n_embd_dec;
+        alternate_lattice.resize(n_values);
+        static const bool validate = muse38g::flag_one("MUSE_38J_VALIDATE");
+        std::vector<float> primary_saved;
+        if (validate) primary_saved.assign(primary, primary + n_values);
+        const bool complete = muse_38j_draft_second(params.ctx_dft, batch.get(), dp.pos0, dp.dflash2_question,
+                                                   other_bias, alternate_lattice.data(), alternate_lattice.size());
+        if (validate) {
+            const auto * after = llama_get_embeddings_nextn(params.ctx_dft);
+            GGML_ASSERT(after && std::memcmp(after, primary_saved.data(), n_values * sizeof(float)) == 0);
+        }
+        if (!complete) return;
+
+        last_second_anchor = dp.pos0;
+        ++second_passes;
+
+        auto & alternate = *dp.dflash2_second;
+        int predecessor = 0;
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(params.ctx_dft)));
+        for (int i = 1; i <= width; ++i) {
+            const float * row = alternate_lattice.data() + size_t(i) * n_embd_dec;
+            llama_token token;
+            if (!muse38j::draft::greedy_token(row, selector_top_k, predecessor, params.p_min, n_vocab, token)) break;
+            alternate.push_back(token);
+        }
+        if (alternate.size() < size_t(params.n_min) || !muse38j::draft::distinct_path(*dp.result, alternate)) {
+            alternate.clear();
+        } else {
+            ++second_distinct;
+        }
+        if (validate && (second_passes == 1 || second_passes % 16 == 0 ||
+                (second_distinct == 1 && !alternate.empty()))) {
+            LOG_INF("Muse 38j DFlash2 scratch pass verified primary lattice, %llu distinct/%llu passes, bias %.1f\n",
+                    (unsigned long long) second_distinct, (unsigned long long) second_passes, other_bias);
+        }
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1797,7 +1896,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            int32_t n_draft = params.n_max;
+            if (dp.dflash2_resize_block && dp.dflash2_max > 0) {
+                n_draft = std::min(n_draft, dp.dflash2_max);
+            } else if (dp.dflash2_ladder && dp.dflash2_max <= 7) {
+                n_draft = std::min(n_draft, 7);
+            }
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1810,9 +1914,66 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return;
         }
 
+        const float * prepared = nullptr;
+        if (muse38kn::enabled(34) && n_seq == 1 && dparams[0].dflash2_pipeline &&
+                dparams[0].temp == 0.f && !dparams[0].result_q && selector_top_k == 16 &&
+                !muse_38g_hidraft_available(ctx_dft)) {
+            const auto & dp = dparams[0];
+            prepared = dp.dflash2_pipeline->claim(dp.pos0, dp.id_last, n_block[0], n_embd_dec);
+            if (prepared && muse38kn::validate() && dp.dflash2_pipeline->hits == 1) {
+                LOG_INF("Muse 38k-next lookahead reused a draft at position %d (%d rows)\n", dp.pos0, n_block[0]);
+            }
+        }
+
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        const bool use_history = !prepared && n_seq == 1 && muse_38g_hidraft_available(ctx_dft) &&
+            muse_38g_hidraft_stage(ctx_dft, params.ctx_tgt, 0, dparams[0].pos0);
+        struct hidraft_scope {
+            llama_context * ctx;
+            ~hidraft_scope() {
+                if (ctx) {
+                    muse_38g_hidraft_unstage(ctx);
+                }
+            }
+        } history{use_history ? ctx_dft : nullptr};
+        static const bool align = muse_gsq_fastpp() && muse38g::flag_one("MUSE_38I") &&
+                muse38g::flag_one("MUSE_38I_DRAFT");
+        question_alignment.discard();
+        int align_question = -1;
+        if (!prepared && align && n_seq == 1 && !use_history && !dparams[0].dflash2_legacy_overlap()) {
+            const auto & dp = dparams[0];
+            if (muse38i::draft::eligible(dp.pos0, dp.dflash2_prompt_end, dp.dflash2_question)) {
+                int width = n_block[0] - 1;
+                if (dp.dflash2_max > 0) width = std::min(width, dp.dflash2_max);
+                if (dp.n_max > 0) width = std::min(width, dp.n_max);
+                if (question_alignment.begin(width)) {
+                    align_question = dp.dflash2_question;
+                }
+            }
+        }
+
+        // Only the noise block gets this bias. Committed target feature
+        // injection and speculative verification continue with ordinary masks.
+        struct question_scope {
+            llama_context * ctx;
+            question_scope(llama_context * draft, int first) : ctx(first >= 0 ? draft : nullptr) {
+                if (ctx) muse_38i_draft_question(ctx, first);
+            }
+            ~question_scope() {
+                if (ctx) muse_38i_draft_question(nullptr, -1);
+            }
+        };
+        int ret = 0;
+        if (!prepared) {
+            question_scope question(ctx_dft, align_question);
+            ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        }
+        if (use_history) {
+            muse_38g_hidraft_unstage(ctx_dft);
+            history.ctx = nullptr;
+        }
         if (ret != 0) {
+            question_alignment.discard();
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
         }
@@ -1828,8 +1989,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             auto & result = *dp.result;
 
-            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
-            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+            const float * lattice = prepared;
+            if (!lattice && !dp.dflash2_enqueued) {
+                lattice = llama_get_embeddings_nextn(ctx_dft);
+                GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+            }
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
             const bool sample = params.probabilistic && dp.result_q;
@@ -1845,9 +2009,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
+            if (!prepared && dp.dflash2_enqueued) {
+                dp.dflash2_enqueued(dp.dflash2_enqueued_data, dp.pos0, dp.id_last, n_block_tokens);
+                result.reserve(n_block_tokens - 1);
+                if (sample) {
+                    dp.result_q->reserve(n_block_tokens - 1);
+                    sorted_idx.reserve(selector_top_k);
+                }
+                if (sample || params.p_min > 0.0f) {
+                    probs.reserve(selector_top_k);
+                }
+                lattice = llama_get_embeddings_nextn(ctx_dft);
+                GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+            }
 
             int32_t predecessor = 0;
-            for (int32_t i = 1; i < n_block_tokens; ++i) {
+            const int32_t n_predict = dp.dflash2_max > 0
+                    ? std::min(n_block_tokens - 1, dp.dflash2_max) : n_block_tokens - 1;
+            for (int32_t i = 1; i <= n_predict; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
                 const int32_t top_k = selector_top_k;
                 const float * scores = row + top_k + (size_t) predecessor * top_k;
@@ -1902,6 +2081,37 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     dp.result_q->clear();
                 }
             }
+            if (!prepared && n_seq == 1 && !use_history) {
+                draft_second(dp, lattice, n_block_tokens, n_predict, align_question);
+            } else if (prepared && result.empty()) {
+                dp.dflash2_pipeline->discard();
+            }
+        }
+        if (question_alignment.pending_width > 0) {
+            const auto & dp = dparams[0];
+            const int verified_width = dp.n_max > 0
+                    ? (std::min)(int(dp.result->size()), dp.n_max)
+                    : int(dp.result->size());
+            if (verified_width != question_alignment.pending_width) {
+                question_alignment.discard();
+            }
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool other) override {
+        if (n_seq != 1 || seq_id != 0) return;
+        if (other) {
+            question_alignment.discard();
+            return;
+        }
+        if (!question_alignment.accept(n_accepted)) return;
+
+        const auto & state = question_alignment;
+        const int rounds = state.native_rounds + state.biased_rounds;
+        static const bool validate = muse38g::flag_one("MUSE_38I_VALIDATE");
+        if ((state.biased_rounds == 1 && rounds <= 3) || (validate && rounds % 16 == 0)) {
+            LOG_INF("Muse 38i DFlash question alignment: native %d/%d, biased %d/%d accepted/rounds\n",
+                    state.native_accepted, state.native_rounds, state.biased_accepted, state.biased_rounds);
         }
     }
 };
@@ -2563,6 +2773,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    void clear_saved_state(llama_seq_id seq_id) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+            verify_h_rows[seq_id] = 0;
+        }
+    }
+
     void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
@@ -2582,6 +2799,17 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
 
     // shared across all sequences
     common_ngram_simple_config config;
+    std::vector<size_t> prompt_sizes;
+    std::vector<draft_prefix::index> prefix_indices;
+
+    // Input and reply positions immediately after a verified run of text.
+    struct reuse_state {
+        size_t source = 0;
+        size_t reply = 0;
+        bool can_resume = false;
+    };
+    std::vector<reuse_state> reuse;
+    const bool rejoin = std::getenv("MUSE_REJOIN") != nullptr;
 
     common_speculative_impl_ngram_simple(
             const common_params_speculative & params, uint32_t n_seq,
@@ -2589,14 +2817,20 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, n_seq, params.ngram_simple.size_m)
         , params(params.ngram_simple)
         , config(config)
+        , prompt_sizes(n_seq, 0)
+        , prefix_indices(n_seq)
+        , reuse(n_seq)
     {
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
         SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d\n",
                 this->params.size_n, this->params.size_m, this->params.min_hits);
     }
 
-    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
-        // noop
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < prompt_sizes.size());
+        prompt_sizes[seq_id] = prompt.size();
+        prefix_indices[seq_id].reset();
+        reuse[seq_id] = {};
     }
 
     bool process(const common_batch & /*batch*/) override {
@@ -2613,12 +2847,92 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                 continue;
             }
 
-            *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+            // Muse can verify a long passage from the current request in one batch.
+            // Copied candidates do not populate result_q. The target sampler chooses
+            // every token and stops the run at the first disagreement, at any temperature.
+            static const bool smart = std::getenv("MUSE_REUSE") != nullptr;
+            const size_t local_copy = dp.dflash2_copy ? dp.dflash2_copy->size() : 0;
+            if (!smart) {
+                *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+                if (!muse38kn::prefer_native_copy(dp.result->size(), local_copy, dp.n_max)) {
+                    dp.result->clear();
+                }
+                continue;
+            }
+            if ((dp.result_q && !rejoin) || !dp.prompt || !dp.result || dp.prompt->empty()) {
+                continue;
+            }
+            const auto & hist = *dp.prompt;
+            const size_t n = hist.size();
+            auto & state = reuse[seq_id];
+            const size_t usual = std::max<size_t>(8, config.size_ngram);
+            const bool resumed = rejoin && state.can_resume && n >= state.reply && n - state.reply <= 48;
+            const size_t min_match = resumed ? 4u : usual;
+            const size_t limit = std::min<size_t>(63, config.size_mgram);
+            // Never extend a match with newly generated text. This avoids
+            // speculative loops on indentation or repeated control structures.
+            const size_t src_n = prompt_sizes[seq_id];
+            if (src_n < min_match + 7 || n < src_n + min_match - 1 || limit < 7 || dp.n_max < 7) {
+                continue;
+            }
+            // A suffix ending at the just-sampled token can have multiple matches.
+            // Prefer the longest match, and on a tie use only the common continuation.
+            size_t best = 0, from = 0, count = 0;
+            auto & index = prefix_indices[seq_id];
+            const bool indexed = dp.fixed_prefix && src_n <= 1048576;
+            if (indexed && index.empty()) {
+                index.build(hist.data(), src_n);
+                SPC_INF("Draft prefix index active, %zu tokens\n", src_n);
+            }
+            // A bucket contains every exact match of four or more tokens.
+            // Resolve collisions and ties with the original token comparison.
+            const size_t first = indexed ? index.first(hist.data()+n-3, dp.id_last) : src_n-7;
+            for (size_t end = first; end >= min_match; end = indexed ? index.next(end) : end-1) {
+                if (hist[end-1] != dp.id_last) {
+                    continue;
+                }
+                size_t len = 1;
+                while (len < end && len <= n - src_n && len < 192 && hist[end-1-len] == hist[n-len]) {
+                    ++len;
+                }
+                if (len < min_match || len < best) {
+                    continue;
+                }
+                // After an edit, allow a shorter match only near a recent verified span.
+                if (len < std::min<size_t>(9, usual) &&
+                        !(resumed && end + 12 >= state.source && end <= state.source + 56)) {
+                    continue;
+                }
+                if (len > best) {
+                    best = len;
+                    from = end;
+                    count = std::min({ limit, src_n - end, size_t(dp.n_max) });
+                } else {
+                    size_t agree = 0;
+                    while (agree < count && end + agree < src_n && hist[from+agree] == hist[end+agree]) {
+                        ++agree;
+                    }
+                    count = agree;
+                }
+            }
+            // Reuse is speculative. Every candidate is checked by the target sampler.
+            if (count >= 7) {
+                const size_t m = count >= 63 ? 63 : count >= 31 ? 31 : count >= 15 ? 15 : 7;
+                if (!muse38kn::prefer_native_copy(m, local_copy, dp.n_max)) continue;
+                state.source = from;
+                state.reply = n;
+                dp.result->assign(hist.begin() + from, hist.begin() + from + m);
+            }
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t accepted, bool other) override {
+        if (!other && rejoin) {
+            auto & state = reuse[seq_id];
+            state.source += accepted;
+            state.reply += accepted;
+            state.can_resume = accepted >= 7;
+        }
     }
 };
 
@@ -3359,6 +3673,7 @@ struct common_speculative_init_result::impl {
 
     // note: the order in which model, context, etc. are declared matters because their destructors will be called bottom-to-top
     llama_model_ptr   model;
+    std::unique_ptr<muse38kn::draft_imatrix::collector> draft_calibration;
     llama_context_ptr context;
 };
 
@@ -3410,6 +3725,26 @@ common_speculative_init_result::common_speculative_init_result(
             return;
         }
 
+        const auto calibration_path = muse38kn::draft_imatrix::configured_path();
+        if (!calibration_path.empty()) {
+            using namespace muse38kn::draft_imatrix;
+            if (cparams.cb_eval ||
+                    llama_model_dflash_variant(model_dft) != LLAMA_DFLASH_VARIANT_DFLASH2 ||
+                    llama_model_n_layer(model_dft) != layers ||
+                    llama_model_n_embd(model_dft) != width) {
+                LOG_ERR("%s: draft calibration requires the Muse DFlash2 draft and its own evaluation callback\n", __func__);
+                return;
+            }
+            std::error_code ec;
+            const bool output_exists = std::filesystem::exists(std::filesystem::symlink_status(calibration_path, ec));
+            if (output_exists || (ec && ec != std::errc::no_such_file_or_directory)) {
+                LOG_ERR("%s: draft calibration requires a new output path\n", __func__);
+                return;
+            }
+            pimpl->draft_calibration = std::make_unique<collector>(calibration_path);
+            cparams.cb_eval = collector::callback;
+            cparams.cb_eval_user_data = pimpl->draft_calibration.get();
+        }
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
             LOG_ERR("%s: failed to create draft context\n", __func__);
@@ -3417,6 +3752,7 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->context.reset(ctx_dft);
+        if (pimpl->draft_calibration) pimpl->draft_calibration->activate();
     } else if (spec_mtp) {
         model_path = params.model.path;
 
@@ -3723,6 +4059,7 @@ void common_speculative_draft(common_speculative * spec) {
 
             if (dp.drafting) {
                 n_drafting++;
+                if (dp.dflash2_second) dp.dflash2_second->clear();
             }
         }
 
@@ -3732,6 +4069,24 @@ void common_speculative_draft(common_speculative * spec) {
     }
 
     for (auto & impl : spec->impls) {
+        if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 && muse38kn::enabled(19)) {
+            bool any_drafting = false;
+            for (size_t i = 0; i < dparams.size(); ++i) {
+                auto & dp = dparams[i];
+                if (!dp.drafting) continue;
+                if (dp.dflash2_copy && dp.dflash2_copy_depth && !dp.result_q &&
+                        muse38kn::valid_copy_depth(dp.dflash2_copy->size(), dp.n_max)) {
+                    GGML_ASSERT(dp.result != dp.dflash2_copy && dp.result->empty());
+                    dp.result->swap(*dp.dflash2_copy);
+                    *dp.dflash2_copy_depth = int(dp.result->size());
+                    spec->impl_last[i] = nullptr;
+                    dp.drafting = false;
+                } else {
+                    any_drafting = true;
+                }
+            }
+            if (!any_drafting) break;
+        }
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
@@ -3798,6 +4153,16 @@ void common_speculative_draft(common_speculative * spec) {
     }
 }
 
+bool common_speculative_used_ngram_simple(const common_speculative * spec, llama_seq_id seq_id) {
+    const auto * impl = spec->impl_last[seq_id];
+    return impl && impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
+}
+
+bool common_speculative_used_dflash2(const common_speculative * spec, llama_seq_id seq_id) {
+    const auto * impl = spec->impl_last[seq_id];
+    return impl && impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+}
+
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
     common_speculative_impl * impl = spec->impl_last[seq_id];
 
@@ -3834,6 +4199,13 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
     }
 }
 
+void common_speculative_accept_external(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
+    spec->impl_last[seq_id] = nullptr;
+    for (auto & impl : spec->impls) {
+        impl->accept(seq_id, n_accepted, true);
+    }
+}
+
 // TODO: support the case of more than one speculative implementations having a state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
     if (spec == nullptr) {
@@ -3856,6 +4228,14 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 
     for (auto & impl : spec->impls) {
         impl->set_state(seq_id, data);
+    }
+}
+
+void common_speculative_clear_saved_state(common_speculative * spec, llama_seq_id seq_id) {
+    if (spec) {
+        for (auto & impl : spec->impls) {
+            impl->clear_saved_state(seq_id);
+        }
     }
 }
 

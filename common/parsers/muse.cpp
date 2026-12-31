@@ -86,6 +86,13 @@ common_chat_params muse_dialect::init(
     // Constrained grammar whenever tools are offered or a response format is requested.
     auto include_grammar = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
+    if (inputs.is_inference && inputs.add_generation_prompt && !inputs.has_continuation() &&
+        !inputs.enable_thinking && !has_tools && !has_response_format && extract_reasoning) {
+        const std::string direct = " to=user<|message|>";
+        data.prompt.append(direct);
+        data.generation_prompt += direct;
+    }
+
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start_token = p.token("<|start|>");
         auto message     = p.token("<|message|>");

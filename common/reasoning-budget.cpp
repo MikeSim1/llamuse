@@ -280,6 +280,26 @@ common_reasoning_budget_state common_reasoning_budget_get_state(const struct lla
     return ((const common_reasoning_budget_ctx *)smpl->ctx)->state;
 }
 
+bool common_reasoning_budget_allows_greedy_rows(const struct llama_sampler * smpl, int max_internal_accepts) {
+    if (max_internal_accepts < 0) return false;
+    if (!smpl) return true;
+    const auto * ctx = static_cast<const common_reasoning_budget_ctx *>(smpl->ctx);
+    switch (ctx->state) {
+        case REASONING_BUDGET_IDLE:
+        case REASONING_BUDGET_DONE:
+            // The earliest start match consumes one token before any countdown.
+            return max_internal_accepts <= ctx->budget;
+        case REASONING_BUDGET_COUNTING:
+            // Ending and reopening the block can only extend this horizon.
+            return max_internal_accepts < ctx->remaining;
+        case REASONING_BUDGET_WAITING_UTF8:
+            return max_internal_accepts == 0;
+        case REASONING_BUDGET_FORCING:
+            return false;
+    }
+    return false;
+}
+
 const llama_tokens * common_reasoning_budget_get_end_match(const struct llama_sampler * smpl) {
     if (!smpl) {
         return nullptr;

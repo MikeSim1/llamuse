@@ -1,4 +1,5 @@
 #include "ops.h"
+#include "../muse-38i-mask.h"
 
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
@@ -9748,6 +9749,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 void ggml_compute_forward_flash_attn_ext(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+    GGML_ASSERT(!(dst->op_params[10] & muse38i::compact_mask_flag));
     GGML_ASSERT(!ggml_flash_attn_ext_has_bias(dst) || ggml_flash_attn_ext_bias_is_indexed(dst));
     switch (ggml_prec_get_acc(dst)) {
         case GGML_PREC_UNDEFINED:
@@ -12487,12 +12489,46 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+static bool ggml_cpu_muse_conv2_supported(const ggml_tensor * op) {
+    const auto * x = op->src[0];
+    const auto * d = op->src[1];
+    const auto * b = op->src[2];
+    const int side = op->op_params[GGML_INTERNAL_OP_PARAMS];
+    return x && d && b && (side == 0 || side == 1) && ggml_is_matrix(x) && ggml_is_matrix(d) &&
+        x->ne[0] == 6656 && x->ne[1] == 8 && d->ne[0] == 1664 && d->ne[1] == 8 &&
+        b->ne[0] == 6656 && b->ne[1] == 2 && b->ne[2] == 2 && b->ne[3] == 1 &&
+        ggml_are_same_shape(x, op) && ggml_is_contiguous(x) && ggml_is_contiguous(d) &&
+        ggml_is_contiguous(b) && ggml_is_contiguous(op) && x->type == GGML_TYPE_F32 &&
+        d->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+}
+
+static void ggml_compute_forward_muse_conv2(const ggml_compute_params * params, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_cpu_muse_conv2_supported(dst));
+    const auto * x = (const float *) dst->src[0]->data;
+    const auto * d = (const float *) dst->src[1]->data;
+    const auto * b = (const float *) dst->src[2]->data;
+    auto * out = (float *) dst->data;
+    const int side = dst->op_params[GGML_INTERNAL_OP_PARAMS];
+    const int begin = 6656*8*params->ith/params->nth;
+    const int end = 6656*8*(params->ith + 1)/params->nth;
+    for (int i = begin; i < end; ++i) {
+        const int col = i%6656;
+        const int t = i/6656;
+        const int j = 1664*t + 832*side + col/16;
+        const int k = 13312*side + col;
+        const volatile float tap0 = (d[j] + b[k])*x[i];
+        const volatile float tap1 = (d[j + 416] + b[k + 6656])*(t > 0 ? x[i - 6656] : 0.0f);
+        out[i] = tap0 + tap1;
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
+    { "ggml_internal_muse_dflash_conv2", ggml_compute_forward_muse_conv2 },
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
 };

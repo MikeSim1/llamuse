@@ -1,4 +1,10 @@
+#pragma once
+
 #include "common-context.cuh"
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "muse-38kn-arena.cuh"
+#endif
 
 #include <atomic>
 #include <memory>
@@ -17,6 +23,14 @@ struct ggml_cuda_internal_async {
     cudaStream_t streams[5] = {};
     cudaEvent_t  event      = nullptr;
     cudaEvent_t  event_call = nullptr; // the arguments of the last host call are in host memory
+    cudaStream_t muse_kv_stream = nullptr;
+    cudaEvent_t muse_kv_ready = nullptr;
+    cudaEvent_t muse_kv_consumed = nullptr;
+    cudaEvent_t muse_38kn_kv_ready[3] = {};
+    cudaEvent_t muse_38kn_kv_consumed[3] = {};
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    muse38kn_scratch::arena muse_attention_arena;
+#endif
 
     std::vector<const ggml_tensor *> fills; // copies that did not join yet, in turn on the first streams
     std::vector<const ggml_tensor *> books; // book ops that did not join yet, on the stream after them

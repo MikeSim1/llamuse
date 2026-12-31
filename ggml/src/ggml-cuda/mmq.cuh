@@ -16,6 +16,20 @@ typedef void (*ggml_cuda_mmq_load_tiles_t)(const char * __restrict__ x, const ch
     const int kbx0, const int i_max, const int stride);
 typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00);
 
+#include "muse-38kn-weight-layout.h"
+
+// A negative row stride describes a packed tile with a tile-local base.
+template<typename Block, int BlocksPerUnit = 1>
+static __device__ __forceinline__ const Block * muse38kn_mmq_block(
+        const char * data, int unit, int row, int stride) {
+    const auto * base = reinterpret_cast<const Block *>(data);
+    if (stride >= 0) {
+        return base + unit + row*stride;
+    }
+    constexpr int group = muse38kn_weight::grouped_units(sizeof(Block)*BlocksPerUnit)*BlocksPerUnit;
+    return base + muse38kn_weight::packed_block_index<group>(unit, row, -stride);
+}
+
 #include "mmq-load-tiles.cuh"
 #include "mmq-vec-dot.cuh"
 
@@ -519,7 +533,12 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-        load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+        if (stride_row_x < 0) {
+            load_tiles(x + size_t(offset_x)*ggml_cuda_type_traits<type>::bs,
+                       x_gate, tile_x, kb0, tile_x_i_max, stride_row_x);
+        } else {
+            load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+        }
         {
             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
 #pragma unroll
@@ -727,7 +746,8 @@ static __global__ void mul_mat_q(
 
         const int tile_x_i_max = nrows_x - it*I_dst - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I_dst*stride_row_x;
+        const int row_stride = stride_row_x < 0 ? -stride_row_x : stride_row_x;
+        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I_dst*row_stride;
 
         // With ids the NVFP4 weight scales are per expert.
         const float * x_scale_tile    = x_scale    && ids_dst ? x_scale    + zt : x_scale;
@@ -807,7 +827,8 @@ static __global__ void mul_mat_q(
 
         const int tile_x_i_max = nrows_x - it*I - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+        const int row_stride = stride_row_x < 0 ? -stride_row_x : stride_row_x;
+        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*row_stride;
 
         const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
 
@@ -875,7 +896,8 @@ static __global__ void mul_mat_q(
 
     const int tile_x_i_max = nrows_x - it*I - 1;
 
-    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+    const int row_stride = stride_row_x < 0 ? -stride_row_x : stride_row_x;
+    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*row_stride;
 
     const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
 

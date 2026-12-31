@@ -137,6 +137,7 @@ public:
     // llama_kv_cache_iswa_context specific API
     //
 
+    bool plan_muse38i_prefill();
     const llama_kv_cache_context * get_base() const;
     const llama_kv_cache_context * get_swa()  const;
 

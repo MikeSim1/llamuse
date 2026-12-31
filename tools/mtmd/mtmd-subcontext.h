@@ -38,6 +38,8 @@ ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device);
 struct mtmd_backends {
     ggml_backend_t backend     = nullptr; // backend_cpu if no accelerator
     ggml_backend_t backend_cpu = nullptr;
+    const bool require_gpu;
+    bool logged_gpu_graph = false;
 
     // for ggml_backend_sched_new(), backend_cpu last
     std::vector<ggml_backend_t>             ptrs;
@@ -65,10 +67,11 @@ struct mtmd_backends {
     // in that case its layout is planned first, the buffers only grow if the graph is bigger than the warmup graphs
     // the reserve splits the graph in place, so the graph to allocate is built again after it
     ggml_cgraph * alloc_graph(const std::function<ggml_cgraph * ()> & build);
+    bool reserve_graph(ggml_cgraph * graph);
 
     // device nullptr means CPU
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
-                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
+                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data, bool require_gpu);
     ~mtmd_backends();
 
     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;

@@ -1,7 +1,21 @@
+#include "../ggml/src/muse-fastpp.h"
+#include "../ggml/src/muse-38kn.h"
+#include "../ggml/src/muse-38kn-kv-budget.h"
+#include "muse-38kn-burst-kv.h"
+#include "../ggml/src/muse-38kn-prefill.h"
+#include "../ggml/src/muse-38j-mask.h"
+#include "muse-38i-draft-mask.h"
+#include "muse-38j-draft-kv.h"
 #include "llama-kv-cache.h"
+#include "muse-branch-map.h"
+#include "muse-tree-visibility.h"
+#include "muse-term-pages.h"
+#include "muse-38g.h"
+#include "../ggml/src/ggml-cuda/muse-next/verify/interface.h"
 
 #include "llama-impl.h"
 #include "llama-io.h"
+#include "muse-38kn-slot-validate.h"
 #include "llama-model.h"
 #include "llama-context.h"
 
@@ -9,6 +23,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -108,6 +123,37 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const uint32_t n_layer = hparams.n_layer_all;
+    const bool hidraft = muse38g::enabled("MUSE_38G_HIDRAFT") &&
+        model.arch == LLM_ARCH_DFLASH && llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
+        n_swa == 2048 && kv_size >= n_swa && kv_size <= 4096 && n_layer == 5 &&
+        n_seq_max == 1 && n_stream == 1 && !no_alloc && !other && !is_indexer && !v_trans &&
+        type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0 && hparams.n_pos_per_embd() == 1;
+    if (hidraft) {
+        hidraft_floor = kv_size;
+        kv_size += muse_hidraft::stage_rows;
+    }
+
+    static const bool second = muse_gsq_fastpp() && muse38g::flag_one("MUSE_38J") &&
+            (muse38g::flag_one("MUSE_38J_SECOND") || muse38kn::enabled(34));
+    if (second && !hidraft && model.arch == LLM_ARCH_DFLASH &&
+            llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
+            hparams.n_swa == 2048 && n_layer == 5 && llama_model_n_layer_swa(&model) == int32_t(n_layer) &&
+            n_seq_max == 1 && n_stream == 1 && !no_alloc && !other && !is_indexer && !v_trans) {
+        muse38j_second_floor = kv_size;
+        kv_size += muse38j::draft::reserved_rows;
+    }
+
+    // Keep local attention and the draft at the profile's original precision.
+    const char * lc_q4 = std::getenv("MUSE_LC_Q4");
+    const bool lc_target = model.arch == LLM_ARCH_MUSE_GLIMMER && n_layer == 52 &&
+        hparams.n_embd == 6656 && n_swa == 0 && kv_size == 1048576 && offload &&
+        !other && !is_indexer && !v_trans && n_seq_max == 1 && n_stream == 1 &&
+        std::getenv("MUSE_IQ2_1M") && std::getenv("MUSE_HOST_KV") &&
+        std::strcmp(std::getenv("MUSE_HOST_KV"), "1") == 0;
+    if (lc_target && lc_q4 && std::strcmp(lc_q4, "1") == 0) {
+        type_k = type_v = GGML_TYPE_Q4_0;
+        LLAMA_LOG_INFO("Muse LC Q4_0 enabled for the 13 global layers\n");
+    }
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -169,6 +215,8 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const bool is_mla = hparams.is_mla();
+    ggml_backend_buffer_type_t short_buft = nullptr;
+    uint32_t mapped_layers = 0;
 
     // keep the K/V of the sparse attention layers in a file in mmap_dir, mapped to host memory
     // a no-alloc load picks the same layers, so --fit sees them in host memory and reserves the same graphs
@@ -191,6 +239,9 @@ llama_kv_cache::llama_kv_cache(
 
             if (il_share >= 0) {
                 const auto & layer_share = other->layers[other->map_layer_ids[il_share]];
+                if (layer_share.short_k) {
+                    throw std::runtime_error("Muse GPU prefix does not support sharing global cache tensors");
+                }
 
                 LLAMA_LOG_WARN("%s: layer %3d: sharing with layer %d. k = %p, v = %p\n", __func__, il, il_share,
                         layer_share.k->data, layer_share.v->data);
@@ -231,6 +282,57 @@ llama_kv_cache::llama_kv_cache(
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+            // Opt-in host backing for the 13 global Muse layers only.
+            // Keep all SWA layers, the draft and the compute graph on CUDA.
+            static const bool host_kv=[] {
+                const char * p=std::getenv("MUSE_HOST_KV");
+                return p && std::strcmp(p,"1")==0;
+            }();
+            if (host_kv && model.arch==LLM_ARCH_MUSE_GLIMMER && !hparams.is_swa(il) &&
+                !v_trans && !other && !is_indexer && n_seq_max==1 && n_stream==1 &&
+                kv_size>=8192 && kv_size<=1048576 && type_v==type_k &&
+                (type_k==GGML_TYPE_Q8_0 || type_k==GGML_TYPE_Q4_0) &&
+                !std::strcmp(dev_name,"CUDA0")) {
+                using provider=ggml_backend_buffer_type_t (*)(ggml_backend_buffer_type_t);
+                auto * reg=ggml_backend_dev_backend_reg(dev);
+                auto get_type=reg ? reinterpret_cast<provider>(
+                    ggml_backend_reg_get_proc_address(reg,"muse_host_kv_type_v1")) : nullptr;
+                auto * mapped=get_type ? get_type(buft) : nullptr;
+                if (!mapped) throw std::runtime_error("Mapped Muse KV storage unavailable on CUDA0");
+                static const bool adaptive_refresh = muse38g::flag_one("MUSE_LC_38C") &&
+                        muse38g::flag_one("MUSE_38J") && muse38g::flag_one("MUSE_38J_REFRESH");
+                const bool track_attention = adaptive_refresh || std::getenv("MUSE_LC_RECENT") || std::getenv("MUSE_LC_SPARSE");
+                static const bool track_commit = muse38g::flag_one("MUSE_38J") && muse38g::flag_one("MUSE_38J_GPU");
+                if (lc_target && !mapped_layers && (track_attention || track_commit)) {
+                    muse_lc_notify = reinterpret_cast<muse_lc_dirty_fn>(
+                        ggml_backend_reg_get_proc_address(reg, "muse_lc_dirty_v2"));
+                    if (!muse_lc_notify) throw std::runtime_error("Muse LC needs matching CUDA and llama libraries");
+                    if (adaptive_refresh) {
+                        muse38j_physical = reinterpret_cast<muse38j_physical_fn>(
+                            ggml_backend_reg_get_proc_address(reg, "dense_attention_physical_v1"));
+                        if (!muse38j_physical) throw std::runtime_error("Muse 38j requires physical refresh tracking");
+                    }
+                }
+                if (lc_target && !mapped_layers && track_attention) {
+                    if (muse38g::enabled("MUSE_38G_HIDRAFT")) {
+                        hidraft_read_evidence = reinterpret_cast<hidraft_evidence_fn>(
+                            ggml_backend_reg_get_proc_address(reg, "muse_38g_hidraft_evidence"));
+                        hidraft_write_request = reinterpret_cast<hidraft_request_fn>(
+                            ggml_backend_reg_get_proc_address(reg, "muse_38g_hidraft_set_request"));
+                    }
+                    const char * terms = std::getenv("MUSE_LC_TERMS");
+                    if (terms && std::atoi(terms) > 0 && std::getenv("MUSE_LC_SHARE")) {
+                        muse_lc_upload = reinterpret_cast<muse_lc_terms_fn>(
+                            ggml_backend_reg_get_proc_address(reg, "muse_lc_terms_v1"));
+                        if (!muse_lc_upload) throw std::runtime_error("Muse term selection needs a matching CUDA library");
+                        muse_lc_terms = std::make_shared<muse_term_pages>();
+                        muse_lc_limit = std::min(muse_term_pages::max_pinned, std::atoi(terms));
+                    }
+                }
+                short_buft = buft;
+                ++mapped_layers;
+                buft=mapped;
+            }
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
@@ -277,6 +379,20 @@ llama_kv_cache::llama_kv_cache(
         map_layer_ids[il] = layers.size();
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+    }
+
+    if (hidraft && layers.size() == n_layer) {
+        size_t row_bytes = 0;
+        for (const auto & layer : layers) {
+            row_bytes += layer.k->nb[1] + layer.v->nb[1];
+        }
+        try {
+            hidraft_rows = std::make_unique<muse_hidraft::archive>(row_bytes);
+            LLAMA_LOG_INFO("%s: HiDraft reserved %d temporary rows, one archived row per %d positions\n",
+                           __func__, muse_hidraft::stage_rows, muse_hidraft::sample_stride);
+        } catch (const std::bad_alloc &) {
+            LLAMA_LOG_WARN("%s: unable to allocate HiDraft archive metadata\n", __func__);
+        }
     }
 
     if (reuse) {
@@ -365,6 +481,50 @@ llama_kv_cache::llama_kv_cache(
 
         ctxs_bufs.bufs.emplace_back(std::move(ctx_file), ggml_backend_buffer_ptr(buf));
 #endif
+    }
+
+    // A short request need not cross PCIe to read a mostly empty 1M
+    // allocation. Keep the full RAM allocation for genuine long histories.
+    // The two backing stores have different shapes and permanent addresses.
+    const char * prefix = std::getenv("MUSE_GPU_PREFIX");
+    if (prefix && !no_alloc && short_buft && mapped_layers == 13 && layers.size() == 13 &&
+            (type_k == GGML_TYPE_Q8_0 || (lc_target && type_k == GGML_TYPE_Q4_0)) &&
+            n_swa == 0 && !is_mla && kv_size >= 262144) {
+        int rows = std::atoi(prefix);
+        auto * device = ggml_backend_buft_get_device(short_buft);
+        auto * reg = ggml_backend_dev_backend_reg(device);
+        muse_transfer = reinterpret_cast<transfer_fn>(ggml_backend_reg_get_proc_address(reg,"muse_kv_transfer_v1"));
+        // The same allocation becomes the long-context prefix after migration.
+        const char * resident = std::getenv("MUSE_LC_38D_PREFIX");
+        const int max_rows = lc_target && type_k == GGML_TYPE_Q4_0 && resident &&
+            std::strcmp(resident, prefix) == 0 ? 65536 :
+            (lc_target && type_k == GGML_TYPE_Q4_0 && muse_fastpp_enabled() ? 32768 : 8192);
+        if (muse_transfer && rows == 65536 && muse38kn::enabled(27) && muse_gsq_fastpp() &&
+                lc_target && type_k == GGML_TYPE_Q4_0 && type_v == GGML_TYPE_Q4_0 &&
+                n_stream == 1 && !v_trans && max_rows == 65536) {
+            size_t free_bytes = 0, total_bytes = 0;
+            ggml_backend_dev_memory(device, &free_bytes, &total_bytes);
+            if (total_bytes > 0) {
+                rows = muse38kn_kv::prefix_rows(rows, free_bytes,
+                    2 * layers.size() * ggml_row_size(GGML_TYPE_Q4_0, 256));
+                LLAMA_LOG_INFO("Muse selected a %d-row GPU prefix with %.1f MiB available before KV allocation\n",
+                    rows, free_bytes / double(muse38kn_kv::mib));
+            }
+        }
+        if (muse_transfer && rows >= 256 && rows <= max_rows && rows%256 == 0) {
+            auto * local = ctx_for_buft(short_buft);
+            if (!local) throw std::runtime_error("Cannot allocate Muse prefix tensor metadata");
+            for (auto & layer : layers) {
+                GGML_ASSERT(layer.k && layer.v && layer.k->ne[0] == 256 && layer.v->ne[0] == 256);
+                layer.short_k = ggml_new_tensor_2d(local, type_k, layer.k->ne[0], rows);
+                layer.short_v = ggml_new_tensor_2d(local, type_v, layer.v->ne[0], rows);
+                ggml_set_name(layer.short_k, layer.k->name);
+                ggml_set_name(layer.short_v, layer.v->name);
+            }
+            muse_short_rows = uint32_t(rows);
+            muse_short_active = true; // both allocations are initially zeroed
+            LLAMA_LOG_INFO("Muse GPU prefix active on CUDA0 for up to %u global rows\n",muse_short_rows);
+        }
     }
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
@@ -517,7 +677,324 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 }
 
+ggml_backend_t llama_kv_cache::hidraft_backend(llama_context * ctx) const {
+    auto * const sched = ctx->get_sched();
+    if (!sched || layers.empty()) {
+        return nullptr;
+    }
+    const auto buft = ggml_backend_buffer_get_type(layers.front().k->buffer);
+    for (const auto & layer : layers) {
+        if (ggml_backend_buffer_get_type(layer.k->buffer) != buft || ggml_backend_buffer_get_type(layer.v->buffer) != buft) {
+            return nullptr;
+        }
+    }
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        auto * backend = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_get_default_buffer_type(backend) == buft) {
+            return backend;
+        }
+    }
+    return nullptr;
+}
+
+static ggml_backend_buffer_ptr hidraft_pinned_buffer(ggml_backend_t backend, size_t bytes) {
+    const auto device = ggml_backend_get_device(backend);
+    const auto host_type = ggml_backend_dev_host_buffer_type(device);
+    if (!host_type) {
+        return {};
+    }
+    ggml_backend_buffer_ptr buffer(ggml_backend_buft_alloc_buffer(host_type, bytes));
+    if (buffer && ggml_backend_buffer_get_type(buffer.get()) == host_type) {
+        return buffer;
+    }
+    return {};
+}
+
+void llama_kv_cache::hidraft_publish(const llama_pos * positions, size_t count, const uint8_t * bytes) {
+    for (size_t i = 0; i < count; ++i) {
+        const llama_pos p = positions[i];
+        if (p < 0) {
+            continue;
+        }
+        const auto until = hidraft_staged.begin() + hidraft_pending;
+        if (std::find(hidraft_staged.begin(), until, p) != until) {
+            hidraft_pending = 0;
+        }
+        if (auto * dst = hidraft_rows->acquire(p)) {
+            std::memcpy(dst, bytes + i * hidraft_rows->row_bytes, hidraft_rows->row_bytes);
+            hidraft_rows->publish(p);
+        }
+    }
+}
+
+void llama_kv_cache::hidraft_finish_download(hidraft_download_slot & slot, bool publish) {
+    if (slot.positions.empty()) {
+        return;
+    }
+    ggml_backend_event_synchronize(slot.done.get());
+    if (publish && hidraft_rows) {
+        hidraft_publish(slot.positions.data(), slot.positions.size(),
+            static_cast<const uint8_t *>(ggml_backend_buffer_get_base(slot.host.get())));
+    }
+    slot.positions.clear();
+}
+
+void llama_kv_cache::hidraft_archive(llama_context * ctx, llama_seq_id seq, llama_pos first, llama_pos end) {
+    if (!hidraft_rows || seq != 0 || first < 0 || end <= first) {
+        return;
+    }
+    end = std::min(end, muse_hidraft::max_positions);
+    if (first >= end || GGML_PAD(first, muse_hidraft::sample_stride) >= end) {
+        return;
+    }
+    const auto & cells = v_cells[0];
+    struct row {
+        uint32_t cell;
+        llama_pos position;
+    };
+    std::vector<row> rows;
+    for (uint32_t i = 0; i < hidraft_floor; ++i) {
+        if (cells.is_empty(i) || !cells.seq_has(i, seq)) {
+            continue;
+        }
+        const llama_pos position = cells.pos_get(i);
+        if (first <= position && position < end && muse_hidraft::archive::anchor(position)) {
+            rows.push_back({i, position});
+        }
+    }
+    if (rows.empty()) {
+        return;
+    }
+
+    // The injection writes packed, RoPE-rotated rows on the same draft stream.
+    // Queue its downloads there before a later injection can overwrite the rows.
+    constexpr size_t max_async_rows = 16;
+    auto * backend = hidraft_backend(ctx);
+    auto & slot = hidraft_downloads[hidraft_next_download];
+    if (backend && rows.size() <= max_async_rows && !slot.attempted) {
+        slot.attempted = true;
+        slot.host = hidraft_pinned_buffer(backend, max_async_rows * hidraft_rows->row_bytes);
+        if (slot.host) {
+            slot.done.reset(ggml_backend_event_new(ggml_backend_get_device(backend)));
+        }
+    }
+    if (backend && rows.size() <= max_async_rows && slot.host && slot.done) {
+        hidraft_finish_download(slot, true);
+        slot.positions.reserve(rows.size());
+        auto * dst = static_cast<uint8_t *>(ggml_backend_buffer_get_base(slot.host.get()));
+        for (const auto & row : rows) {
+            slot.positions.push_back(row.position);
+            for (const auto & layer : layers) {
+                for (const ggml_tensor * tensor : {layer.k, layer.v}) {
+                    const size_t bytes = tensor->nb[1];
+                    ggml_backend_tensor_get_async(backend, tensor, dst, row.cell * bytes, bytes);
+                    dst += bytes;
+                }
+            }
+        }
+        ggml_backend_event_record(slot.done.get(), backend);
+        hidraft_next_download = (hidraft_next_download + 1) % hidraft_downloads.size();
+        return;
+    }
+
+    // Keep publication ordered across the asynchronous and synchronous paths.
+    for (unsigned i = 0; i < hidraft_downloads.size(); ++i) {
+        hidraft_finish_download(hidraft_downloads[(hidraft_next_download + i) % hidraft_downloads.size()], true);
+    }
+    ctx->synchronize();
+    std::vector<uint8_t> data(rows.size() * hidraft_rows->row_bytes);
+    std::vector<llama_pos> positions;
+    std::vector<const ggml_tensor *> tensors;
+    std::vector<size_t> offsets, sizes, dest;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        size_t dst = i * hidraft_rows->row_bytes;
+        positions.push_back(rows[i].position);
+        for (const auto & layer : layers) {
+            for (const ggml_tensor * tensor : {layer.k, layer.v}) {
+                const size_t bytes = tensor->nb[1];
+                tensors.push_back(tensor);
+                offsets.push_back(rows[i].cell * bytes);
+                sizes.push_back(bytes);
+                dest.push_back(dst);
+                dst += bytes;
+            }
+        }
+    }
+    ggml_backend_tensor_get_n(tensors.data(), data.data(), offsets.data(), sizes.data(), dest.data(), tensors.size());
+    hidraft_publish(positions.data(), positions.size(), data.data());
+}
+
+void llama_kv_cache::hidraft_set_request(uint64_t request) const {
+    if (hidraft_write_request) {
+        hidraft_write_request(request);
+    }
+}
+
+int llama_kv_cache::hidraft_evidence(llama_seq_id seq, llama_pos anchor, llama_pos * pages, int count) const {
+    if (!hidraft_read_evidence || !hidraft_write_request || seq != 0 || n_stream != 1 || layers.empty() || count <= 0) {
+        return 0;
+    }
+    std::array<int32_t, muse_hidraft::stage_rows / muse_hidraft::samples * 4> physical{};
+    const int n = hidraft_read_evidence(layers.front().k->data, physical.data(), int(physical.size()));
+    const auto & cells = v_cells[0];
+    int out = 0;
+    for (int i = 0; i < std::min(n, int(physical.size())) && out < count; ++i) {
+        const int row = physical[i];
+        if (row < 0 || uint64_t(row) + muse_hidraft::page_rows > cells.size() || cells.is_empty(row)) {
+            continue;
+        }
+        const llama_pos position = cells.pos_get(row);
+        if (position < 0 || int64_t(position) + muse_hidraft::page_rows > anchor) {
+            continue;
+        }
+        bool consecutive = true;
+        for (int j = 0; j < muse_hidraft::page_rows; ++j) {
+            if (cells.is_empty(row + j) || !cells.seq_has(row + j, seq) || cells.pos_get(row + j) != position + j) {
+                consecutive = false;
+                break;
+            }
+        }
+        if (consecutive && std::find(pages, pages + out, position) == pages + out) {
+            pages[out++] = position;
+        }
+    }
+    return out;
+}
+
+bool llama_kv_cache::hidraft_stage(
+        llama_context * ctx, llama_seq_id seq, llama_pos anchor, const llama_pos * pages, int count,
+        uint64_t request, bool prefetch) {
+    hidraft_unstage();
+    if (!hidraft_rows || !request || seq != 0 || anchor <= int32_t(n_swa)) {
+        return false;
+    }
+
+    if (hidraft_pending > 0 && request == hidraft_request &&
+            anchor >= hidraft_anchor && int64_t(anchor) - hidraft_anchor <= 32) {
+        if (!prefetch) {
+            hidraft_activate(hidraft_pending);
+            hidraft_pending = 0;
+        }
+        return true;
+    }
+    hidraft_pending = 0;
+    if (!pages || count <= 0) {
+        return false;
+    }
+
+    muse_hidraft::archive::rows selected{};
+    const llama_pos older_than = anchor - int32_t(n_swa);
+    const int n = hidraft_rows->select(pages, count, older_than, hidraft_staged, selected);
+    if (n == 0) {
+        return false;
+    }
+
+    // Use the same stream that runs draft attention. Its first read of the staged
+    // rows is ordered after the uploads, even while the target runs elsewhere.
+    auto * stream_backend = hidraft_backend(ctx);
+    if (stream_backend && !hidraft_upload_attempted) {
+        hidraft_upload_attempted = true;
+        hidraft_host = hidraft_pinned_buffer(stream_backend, muse_hidraft::stage_rows * hidraft_rows->row_bytes);
+        if (hidraft_host) {
+            hidraft_upload.reset(ggml_backend_event_new(ggml_backend_get_device(stream_backend)));
+        }
+    }
+    const bool asynchronous = stream_backend && hidraft_host && hidraft_upload;
+    // A pageable staging fallback is useful at demand time. Skip it while the
+    // target is running to avoid extending the verifier's critical path.
+    if (prefetch && !asynchronous) {
+        return false;
+    }
+    std::vector<uint8_t> pageable;
+    auto * data = static_cast<uint8_t *>(nullptr);
+    if (asynchronous) {
+        // Do not touch the pinned source again until its previous upload is done.
+        hidraft_wait_upload();
+        data = static_cast<uint8_t *>(ggml_backend_buffer_get_base(hidraft_host.get()));
+    } else {
+        ctx->synchronize();
+        pageable.resize(n * hidraft_rows->row_bytes);
+        data = pageable.data();
+    }
+    std::vector<ggml_tensor *> tensors;
+    std::vector<size_t> offsets, sizes, src;
+    size_t row_offset = 0;
+    size_t staging_offset = 0;
+    for (const auto & layer : layers) {
+        for (ggml_tensor * tensor : {layer.k, layer.v}) {
+            const size_t bytes = tensor->nb[1];
+            for (int i = 0; i < n; ++i) {
+                std::memcpy(data + staging_offset + i * bytes, selected[i] + row_offset, bytes);
+            }
+            tensors.push_back(tensor);
+            offsets.push_back(hidraft_floor * bytes);
+            sizes.push_back(n * bytes);
+            src.push_back(staging_offset);
+            staging_offset += n * bytes;
+            row_offset += bytes;
+        }
+    }
+    if (asynchronous) {
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            ggml_backend_tensor_set_async(stream_backend, tensors[i], data + src[i], offsets[i], sizes[i]);
+        }
+        ggml_backend_event_record(hidraft_upload.get(), stream_backend);
+        hidraft_upload_recorded = true;
+    } else {
+        ggml_backend_tensor_set_n(tensors.data(), data, offsets.data(), sizes.data(), src.data(), tensors.size());
+    }
+    if (prefetch) {
+        hidraft_pending = n;
+        hidraft_anchor = anchor;
+        hidraft_request = request;
+        return true;
+    }
+    hidraft_activate(n);
+    return true;
+}
+
+void llama_kv_cache::hidraft_activate(int rows) {
+    hidraft_count = rows;
+    static const bool logged = [&] {
+        LLAMA_LOG_INFO("%s: staged %d sampled historical draft rows\n", __func__, hidraft_count);
+        return true;
+    }();
+    (void) logged;
+}
+
+void llama_kv_cache::hidraft_unstage() {
+    hidraft_count = 0;
+}
+
+void llama_kv_cache::hidraft_wait_upload() {
+    if (hidraft_upload_recorded) {
+        ggml_backend_event_synchronize(hidraft_upload.get());
+        hidraft_upload_recorded = false;
+    }
+}
+
+void llama_kv_cache::hidraft_reset() {
+    hidraft_unstage();
+    hidraft_pending = 0;
+    hidraft_anchor = -1;
+    hidraft_request = 0;
+    if (hidraft_rows) {
+        hidraft_wait_upload();
+        for (auto & slot : hidraft_downloads) {
+            hidraft_finish_download(slot, false);
+        }
+        hidraft_rows->clear();
+    }
+}
+
+void llama_kv_cache::hidraft_disable() {
+    hidraft_reset();
+    hidraft_rows.reset();
+}
+
 void llama_kv_cache::clear(bool data) {
+    hidraft_reset();
+    if (muse_lc_terms) muse_lc_terms->reset();
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -570,6 +1047,27 @@ llama_kv_cache::kv_file_map::~kv_file_map() {
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    return seq_rm_impl(seq_id, p0, p1, false);
+}
+
+bool llama_kv_cache::seq_rm_impl(llama_seq_id seq_id, llama_pos p0, llama_pos p1, bool evict_swa) {
+    if (hidraft_rows && !evict_swa && (seq_id == -1 || seq_id == 0)) {
+        hidraft_unstage();
+        const llama_pos limit = p1 < 0 ? muse_hidraft::max_positions : p1;
+        const auto until = hidraft_staged.begin() + hidraft_pending;
+        if (std::any_of(hidraft_staged.begin(), until, [&](llama_pos p) { return p0 <= p && p < limit; })) {
+            hidraft_pending = 0;
+        }
+        for (auto & slot : hidraft_downloads) {
+            for (auto & p : slot.positions) {
+                if (p0 <= p && p < limit) {
+                    p = -1;
+                }
+            }
+        }
+        hidraft_rows->erase(p0, limit);
+    }
+    if (muse_lc_terms) muse_lc_terms->invalidate(std::max(0, int(p0)), 1);
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return true;
@@ -627,6 +1125,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 }
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    hidraft_reset();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -719,6 +1218,9 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 }
 
 void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
+    if (seq_id != 0) {
+        hidraft_reset();
+    }
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -746,6 +1248,9 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    if (shift != 0) {
+        hidraft_reset();
+    }
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -796,6 +1301,9 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    if (d != 1) {
+        hidraft_reset();
+    }
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -983,12 +1491,104 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     return res;
 }
 
+// The committed anchor may be above the logical frontier. Only the target
+// global cache owns this callback. Publish a bound after SET_ROWS invalidation
+// for both compact and ordinary masks, never from the speculative draft.
+void llama_kv_cache::muse38j_anchor(const slot_info & slots, const llama_ubatch & batch) const {
+    if (!muse38j_physical) return;
+    const uint32_t width = batch.n_tokens;
+    const auto publish = [&]() -> bool {
+        if (!width || width > 64 || other || v_trans || n_stream != 1 || seq_to_stream[0] != 0 ||
+                hidraft_count || swa_type != LLAMA_SWA_TYPE_NONE || hparams.n_pos_per_embd() != 1 ||
+                batch.n_pos != 1 || batch.n_seqs_unq != 1 || batch.is_mixed() ||
+                !batch.pos || !batch.seq_id || !batch.n_seq_id || batch.pos[0] < 0 ||
+                slots.strm.size() != 1 || slots.strm[0] != 0 ||
+                slots.idxs.size() != 1 || slots.idxs.front().size() != width) return false;
+        for (uint32_t i = 0; i < width; ++i) {
+            if (batch.n_seq_id[i] != 1 || !batch.seq_id[i] || batch.seq_id[i][0] != 0 ||
+                    batch.pos[i] != int64_t(batch.pos[0]) + i) return false;
+        }
+        const auto & rows = slots.idxs.front();
+        if (!v_cells.front().seq_zero_has_identity_history(uint32_t(batch.pos[0]), rows.data(), width)) return false;
+        muse38j_physical(batch.pos[0] + 1, int32_t(rows[0]) + 1, int32_t(width));
+        return true;
+    };
+    if (!publish()) muse38j_physical(0, 0, 0);
+}
+
+void llama_kv_cache::muse_lc_dirty(int first, int count) const {
+    if (muse_lc_terms) muse_lc_terms->invalidate(first, count);
+    if (!muse_lc_notify || muse_short_active) return;
+    for (const auto & layer : layers) {
+        // The shared key identifies this cache, even if another model
+        // with identical dimensions is evaluated on the same device.
+        muse_lc_notify(layer.k->data, first, count, layers.front().k->data);
+        muse_lc_notify(layer.v->data, first, count, nullptr);
+    }
+}
+
+void llama_kv_cache::muse_lc_match(int first, int nq, int width) {
+    if (!muse_lc_terms || muse_short_active || v_cells.size() != 1 || layers.empty()) return;
+    const auto & cells = v_cells.front();
+    auto token = [&](int i) -> int32_t {
+        if (i < 0 || uint32_t(i) >= cells.size() || cells.is_empty(i) ||
+            cells.pos_get(i) != i || !cells.seq_has(i, 0)) return -1;
+        return cells.ext_get(i).tok;
+    };
+    muse_lc_terms->select(first, nq, width, muse_lc_limit, token);
+    if (muse_lc_terms->count) {
+        muse_lc_upload(layers.front().k->data, muse_lc_terms->ids, muse_lc_terms->count);
+    }
+}
+
+bool llama_kv_cache::muse38kn_relabel(llama_kv_cache & swa, llama_pos first, int count,
+                                       const llama_token * before, const llama_token * after) {
+    if (other || swa.other || n_stream != 1 || swa.n_stream != 1 ||
+            v_cells.size() != 1 || swa.v_cells.size() != 1 || n_swa || !swa.n_swa ||
+            model.arch != LLM_ARCH_MUSE_GLIMMER || &model != &swa.model) return false;
+    return muse38kn_burst_kv::relabel(v_cells[0], swa.v_cells[0], first, count, before, after,
+            [&](uint32_t base_idx, uint32_t swa_idx) {
+                muse_lc_dirty(int(base_idx), 1);
+                swa.muse_lc_dirty(int(swa_idx), 1);
+            });
+}
+
+bool llama_kv_cache::muse38kn_resident_prefill(const slot_info & slots) const {
+    if (!muse_short_rows || other || hidraft_count || muse38j_second_floor || n_stream != 1 ||
+            slots.strm.size() != 1 || slots.strm[0] != 0 || slots.idxs.size() != 1 || slots.idxs[0].empty()) {
+        return false;
+    }
+    const auto & ids = slots.idxs[0];
+    return muse38kn::prefill::resident_extent(get_n_kv(slots), *std::max_element(ids.begin(), ids.end()), muse_short_rows);
+}
+
+void llama_kv_cache::muse_select_cache(uint32_t n_kv) {
+    const bool gpu = muse_short_view(n_kv);
+    if (gpu == muse_short_active) return;
+    GGML_ASSERT(muse_transfer && layers.size()==13 && n_stream==1 && !v_trans);
+    ggml_tensor * local[26];
+    ggml_tensor * mapped[26];
+    size_t count=0;
+    for (const auto & layer : layers) {
+        local[count] = layer.short_k; mapped[count++] = layer.k;
+        local[count] = layer.short_v; mapped[count++] = layer.v;
+    }
+    muse_transfer(local,mapped,count,gpu);
+    muse_short_active=gpu;
+    if (!gpu) muse_lc_dirty(0, int(muse_short_rows));
+    LLAMA_LOG_DEBUG("Muse prefix migrated to %s at %u global rows\n",gpu ? "CUDA0" : "RAM",n_kv);
+}
+
 bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return true;
     }
 
+    if (do_shift) {
+        muse_select_cache(0);
+        muse_lc_dirty(0, -1);
+    }
     bool updated = false;
 
     auto * sched = lctx->get_sched();
@@ -1067,6 +1667,30 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     return updated;
 }
 
+bool llama_kv_cache::muse38j_second_begin(llama_pos anchor, uint32_t n_tokens, llama_pos pipeline_base) {
+    if (muse38j_second_active) {
+        return false;
+    }
+    const bool ready = pipeline_base < 0
+            ? muse38j::draft::hold_primary(v_cells[0], muse38j_second_floor, anchor, n_tokens)
+            : muse38kn::pipeline::reserve(v_cells[0], muse38j_second_floor, pipeline_base, anchor, n_tokens);
+    if (!ready) {
+        return false;
+    }
+    muse38j_second_head = v_heads[0];
+    muse38j_second_anchor = anchor;
+    muse38j_second_active = true;
+    return true;
+}
+
+void llama_kv_cache::muse38j_second_end() {
+    GGML_ASSERT(muse38j_second_active);
+    muse38j::draft::release_primary(v_cells[0], muse38j_second_anchor);
+    v_heads[0] = muse38j_second_head;
+    muse38j_second_anchor = -1;
+    muse38j_second_active = false;
+}
+
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
 
     if (debug > 0) {
@@ -1135,6 +1759,23 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         }
     }
 
+    if (muse38j_second_active) {
+        if (ubatch.n_seqs_unq != 1 || ubatch.seq_id_unq[0] != 0 ||
+                ubatch.n_tokens > muse38j::draft::max_noise_rows ||
+                ubatch.pos[0] != muse38j_second_anchor) {
+            return {};
+        }
+        slot_info scratch{0, 0, {0}, {{}}};
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            const auto row = muse38j_second_floor + i;
+            GGML_ASSERT(v_cells[0].is_empty(row));
+            scratch.idxs[0].push_back(row);
+        }
+        return scratch;
+    }
+
+    const uint32_t slot_limit = hidraft_floor ? hidraft_floor :
+            (muse38j_second_floor ? muse38j_second_floor : get_size());
     uint32_t n_tokens = ubatch.n_tokens;
     uint32_t n_seqs   = 1;
 
@@ -1178,8 +1819,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             head_cur = 0;
         }
 
-        if (n_tokens > cells.size()) {
-            LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
+        if (n_tokens > slot_limit) {
+            LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, slot_limit);
             return { };
         }
 
@@ -1190,8 +1831,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         const uint32_t n_test = cont ? n_tokens : 1;
 
         while (true) {
-            if (head_cur + n_test > cells.size()) {
-                n_tested += cells.size() - head_cur;
+            if (head_cur + n_test > slot_limit) {
+                n_tested += slot_limit - head_cur;
                 head_cur = 0;
                 continue;
             }
@@ -1228,7 +1869,9 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
 
                         // SWA mask (never recycle masked cells in a full-size SWA cache)
-                        if (!swa_keep_all && llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                        const llama_pos next = muse38kn_burst_kv::reservation::limit(
+                                this, seq_id_cell, cells.seq_pos_max(seq_id_cell) + 1);
+                        if (!swa_keep_all && llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, next)) {
                             can_use = true;
                         }
                     }
@@ -1241,7 +1884,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
                     for (uint32_t seq_id_cell = 0; seq_id_cell < LLAMA_MAX_SEQ; ++seq_id_cell) {
                         if (seq_set.test(seq_id_cell) &&
-                            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell,
+                                muse38kn_burst_kv::reservation::limit(this, seq_id_cell, cells.seq_pos_max(seq_id_cell) + 1))) {
                             can_use = false;
                             break;
                         }
@@ -1265,7 +1909,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 res.idxs[s].clear();
             }
 
-            if (n_tested >= cells.size()) {
+            if (n_tested >= slot_limit) {
                 //LLAMA_LOG_ERROR("%s: failed to find a slot for %d tokens\n", __func__, n_tokens);
                 return { };
             }
@@ -1280,6 +1924,154 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
     assert(res.s1 >= res.s0);
 
     return res;
+}
+
+// All tree rows were allocated as an ordinary sequence with ascending
+// positions. Compact only the data. The destination metadata already matches
+// the logical sequence; normal truncation drops the unchosen temporary rows.
+bool llama_kv_cache::muse_branch_device_layout(const int64_t * slots, int width, llama_pos start,
+                                               muse_verify::commit_cache & out) const {
+    const auto kv_type = type_k();
+    if (model.arch != LLM_ARCH_MUSE_GLIMMER || v_trans || n_stream != 1 ||
+            (kv_type != GGML_TYPE_Q8_0 && kv_type != GGML_TYPE_Q4_0) || type_v() != kv_type ||
+            width < 1 || width > muse_verify::max_rows || layers.size() > muse_verify::max_cache_tensors/2) return false;
+    const auto & cells = v_cells[0];
+    const auto capacity = muse_short_active ? muse_short_rows : cells.size();
+    for (int row = 0; row < width; ++row) {
+        if (slots[row] < 0 || slots[row] >= capacity) return false;
+        const auto slot = uint32_t(slots[row]);
+        if (cells.is_empty(slot) || cells.pos_get(slot) != start + row || !cells.seq_has(slot, 0) ||
+                cells.seq_count(slot) != 1 || cells.get_shift(slot) != 0) return false;
+        out.slots[row] = slots[row];
+    }
+    for (const auto & layer : layers) {
+        for (const auto * tensor : {layer.key(muse_short_active), layer.val(muse_short_active)}) {
+            if (!tensor || tensor->type != kv_type || !tensor->buffer || !tensor->data ||
+                    tensor->ne[1] != capacity || tensor->ne[2] != 1 || tensor->ne[3] != 1 ||
+                    tensor->nb[1] != ggml_row_size(tensor->type, tensor->ne[0])) return false;
+            out.tensors[out.count++] = tensor;
+        }
+    }
+    out.mapped_invalidation = muse_lc_notify != nullptr && !muse_short_active;
+    return out.count > 0;
+}
+
+bool llama_kv_cache::muse_branch_copy(const int64_t * slots, const int * path, int count, llama_pos start,
+                                     bool check_only, ggml_backend_t async_backend, bool verify_async, bool & queued) {
+    // Copies use the tensor's packed row size. Q4_0 and Q8_0 have the
+    // same requirements for matching, contiguous K and V row layouts.
+    const auto kv_type = llama_kv_cache::type_k();
+    if (model.arch != LLM_ARCH_MUSE_GLIMMER || v_trans || n_stream != 1 ||
+            (kv_type != GGML_TYPE_Q8_0 && kv_type != GGML_TYPE_Q4_0) ||
+            llama_kv_cache::type_v() != kv_type) return false;
+    auto & cells=v_cells[0];
+    size_t moves=0;
+    for (int i=0;i<count;++i) {
+        for (int r:{i,path[i]}) {
+            const uint32_t slot=(uint32_t)slots[r];
+            if (slot>=cells.size() || (muse_short_active && slot>=muse_short_rows) ||
+                    cells.is_empty(slot) || cells.pos_get(slot)!=start+r ||
+                    !cells.seq_has(slot,0) || cells.seq_count(slot)!=1 || cells.get_shift(slot)!=0) return false;
+        }
+        if (i!=path[i]) ++moves;
+    }
+    if (!moves) return true;
+    for (const auto & layer : layers) {
+        for (auto * t : {layer.key(muse_short_active),layer.val(muse_short_active)}) {
+            if (!t || t->type!=kv_type || !t->buffer || !t->data ||
+                    t->ne[1]!=(muse_short_active ? muse_short_rows : cells.size()) ||
+                    t->ne[2]!=1 || t->ne[3]!=1 || t->nb[1]!=ggml_row_size(t->type,t->ne[0])) return false;
+        }
+    }
+    if (check_only) return true;
+    if (muse_lc_notify) {
+        for (int i = 1; i < count; ++i) {
+            if (i != path[i]) muse_lc_dirty(int(slots[i]), 1);
+        }
+    }
+    if (async_backend) {
+        using submit_fn = bool (*)(ggml_backend_t, const ggml_tensor * const *, size_t,
+                                   const int64_t *, const int *, int);
+        const auto submit = reinterpret_cast<submit_fn>(ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(ggml_backend_get_device(async_backend)), "muse_branch_move_v1"));
+        if (submit && layers.size() <= 52) {
+            const ggml_tensor * tensors[104];
+            size_t n_tensors = 0;
+            for (const auto & layer : layers) {
+                tensors[n_tensors++] = layer.key(muse_short_active);
+                tensors[n_tensors++] = layer.val(muse_short_active);
+            }
+            std::vector<uint8_t> expected;
+            if (verify_async) {
+                ggml_backend_synchronize(async_backend);
+                for (size_t t = 0; t < n_tensors; ++t) {
+                    const auto * tensor = tensors[t];
+                    const size_t bytes = tensor->nb[1];
+                    for (int i = 1; i < count; ++i) {
+                        if (i == path[i]) continue;
+                        const size_t offset = expected.size();
+                        expected.resize(offset + bytes);
+                        ggml_backend_tensor_get(tensor, expected.data() + offset, slots[path[i]]*bytes, bytes);
+                    }
+                }
+            }
+            if (submit(async_backend, tensors, n_tensors, slots, path, count)) {
+                queued = true;
+                if (verify_async) {
+                    ggml_backend_synchronize(async_backend);
+                    queued = false;
+                    std::vector<uint8_t> row;
+                    size_t offset = 0;
+                    for (size_t t = 0; t < n_tensors; ++t) {
+                        const auto * tensor = tensors[t];
+                        const size_t bytes = tensor->nb[1];
+                        row.resize(bytes);
+                        for (int i = 1; i < count; ++i) {
+                            if (i == path[i]) continue;
+                            ggml_backend_tensor_get(tensor, row.data(), slots[i]*bytes, bytes);
+                            GGML_ASSERT(std::memcmp(row.data(), expected.data() + offset, bytes) == 0);
+                            offset += bytes;
+                        }
+                    }
+                    GGML_ASSERT(expected.size() == offset);
+                    static const bool verified = [] {
+                        LLAMA_LOG_INFO("Muse asynchronous branch cache compaction matched original K/V bytes\n");
+                        return true;
+                    }();
+                    (void) verified;
+                }
+                static const bool logged = [] {
+                    LLAMA_LOG_INFO("Muse asynchronous branch cache compaction active\n");
+                    return true;
+                }();
+                (void) logged;
+                return true;
+            }
+        }
+    }
+    const size_t pairs=moves*layers.size()*2;
+    ggml_init_params params={2*pairs*ggml_tensor_overhead(),nullptr,true};
+    auto temp=ggml_context_ptr(ggml_init(params));
+    if (!temp) return false;
+    std::vector<const ggml_tensor *> src;
+    std::vector<ggml_tensor *> dst;
+    src.reserve(pairs);
+    dst.reserve(pairs);
+    // Input indices are strictly increasing. A write can only overwrite
+    // the source of an earlier move. Enqueue in order on each device.
+    for (int i=1;i<count;++i) {
+        if (i==path[i]) continue;
+        for (const auto & layer : layers) for (auto * tensor : {layer.key(muse_short_active),layer.val(muse_short_active)}) {
+            auto * orig=ggml_view_1d(temp.get(),tensor,tensor->ne[0],slots[path[i]]*tensor->nb[1]);
+            auto * dest=ggml_view_1d(temp.get(),tensor,tensor->ne[0],slots[i]*tensor->nb[1]);
+            if (ggml_backend_view_init(orig)!=GGML_STATUS_SUCCESS ||
+                ggml_backend_view_init(dest)!=GGML_STATUS_SUCCESS) return false;
+            src.push_back(orig);
+            dst.push_back(dest);
+        }
+    }
+    ggml_backend_tensor_copy_n(src.data(),dst.data(),src.size());
+    return true;
 }
 
 void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
@@ -1364,7 +2156,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             LLAMA_LOG_DEBUG("%s: purging positions [%d, %d] of sequence %d from KV cache\n",
                     __func__, cells.seq_pos_min(s), seq_pos_max_rm[s], s);
 
-            seq_rm(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1);
+            seq_rm_impl(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1, true);
         }
     }
 
@@ -1433,7 +2225,7 @@ std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
 ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
-    return layers[ikv].k;
+    return layers[ikv].key(muse_short_active);
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
@@ -1448,17 +2240,39 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
-uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo, uint32_t prefill, const llama_ubatch * ubatch) const {
+    if (hidraft_count > 0) {
+        return hidraft_floor + muse_hidraft::stage_rows;
+    }
+    if (muse38j_second_floor && ubatch) {
+        const bool single_token_sequence = ubatch->token && !ubatch->embd && !ubatch->is_mixed() &&
+                ubatch->n_seqs_unq == 1 && ubatch->seq_id_unq[0] == 0;
+        const auto keys = muse38j::draft::noise_key_extent(muse38j_second_floor, ubatch->n_tokens, single_token_sequence);
+        if (keys) return keys;
+    }
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
+    // While ingesting many prompt tiles the ordinary 256-key increment
+    // invalidates a GPU graph every two 128-token tiles. Round up only the
+    // attention view. The causal mask keeps both unused and future cells hidden.
+    // Decoding and branch verification continue to use the usual dimensions.
+    static const int span = std::getenv("MUSE_PP_PAGE") ? std::atoi(std::getenv("MUSE_PP_PAGE")) : 0;
+    const bool pad = prefill > 0 && model.arch == LLM_ARCH_MUSE_GLIMMER && n_stream == 1 &&
+                     (span == 512 || span == 1024 || span == 2048 || span == 4096 || span == 8192);
+    // A short, fresh question uses at most one original page. Preserve
+    // those softmax dimensions, including the last partial tile.
+    const bool short_prompt = pad && prefill <= 256 && sinfo.n_stream() == 1 &&
+                              v_cells[sinfo.strm[0]].used_max_p1() <= 256;
+    const uint32_t n_pad = pad && !short_prompt ? (uint32_t) span : 256u;
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 
-        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
+        const auto limit = muse38j_second_floor && !muse38j_second_active
+                ? muse38j_second_floor : cells.size();
+        result = std::max(std::min(limit, std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
     }
 
     return result;
@@ -1528,7 +2342,7 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & 
 }
 
 uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
-    if (n_stream != 1) {
+    if (hidraft_count > 0 || n_stream != 1) {
         return 0;
     }
 
@@ -1554,13 +2368,16 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     // pad like n_kv so that the graph can be reused
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
-    return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
+    // The scratch block replaces the same logical sequence positions, so
+    // compact row-list capacity also stays at the ordinary allocation limit.
+    const auto limit = muse38j_second_floor ? muse38j_second_floor : get_size();
+    return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), limit);
 }
 
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
-    auto * k = layers[ikv].k;
+    auto * k = layers[ikv].key(muse_short_view(n_kv));
 
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
@@ -1580,7 +2397,7 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
-    auto * v = layers[ikv].v;
+    auto * v = layers[ikv].val(muse_short_view(n_kv));
 
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_v_gqa = v->ne[0];
@@ -1629,12 +2446,12 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
     return layers[ikv].v_scale;
 }
 
-ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
+ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo, uint32_t n_kv) const {
     GGML_UNUSED(sinfo);
 
     const int32_t ikv = map_layer_ids.at(il);
 
-    ggml_tensor * k = layers[ikv].k;
+    ggml_tensor * k = layers[ikv].key(muse_short_view(n_kv));
 
     const int64_t n_embd_head = k_cur->ne[0];
     const int64_t n_head      = k_cur->ne[1];
@@ -1664,12 +2481,12 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     return ggml_set_rows(ctx, k, k_cur, k_idxs);
 }
 
-ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const {
+ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo, uint32_t n_kv) const {
     GGML_UNUSED(sinfo);
 
     const int32_t ikv = map_layer_ids.at(il);
 
-    auto * v = layers[ikv].v;
+    auto * v = layers[ikv].val(muse_short_view(n_kv));
 
     const int64_t n_embd_head = v_cur->ne[0];
     const int64_t n_head      = v_cur->ne[1];
@@ -1846,6 +2663,11 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    uint32_t hidraft_floor;
+    const llama_pos * hidraft_positions;
+    int hidraft_count;
+    muse38i::draft::mask_hint draft_question;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1954,6 +2776,16 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 // cell of the column, negative for padding
                 const int32_t j = rows ? rows[c] : (int32_t) c;
 
+                if (args.hidraft_count > 0 && j >= (int32_t) args.hidraft_floor) {
+                    const int row = j - args.hidraft_floor;
+                    if (seq_id == 0 && row < args.hidraft_count && args.hidraft_positions[row] < seq_pos_min[seq_id]) {
+                        data[idst + c] = mask_keep;
+                    } else {
+                        data[idst + c] = mask_drop;
+                    }
+                    continue;
+                }
+
                 if (j < 0 || cells.is_empty(j)) {
                     goto skip;
                 }
@@ -2004,7 +2836,10 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 if (alibi) {
                     data[idst + c] = llama_cast<T>(static_cast<float>(-std::abs(p0 - p1)));
                 } else {
-                    data[idst + c] = mask_keep;
+                    // Preserve every causal/SWA visibility decision. The
+                    // transient DFlash prior applies only to eligible cells.
+                    data[idst + c] = args.draft_question.first >= 0 && p0 < args.draft_question.first
+                            ? llama_cast<T>(args.draft_question.history_bias) : mask_keep;
                 }
 
                 continue;
@@ -2051,6 +2886,95 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         set_input_attn_mask_impl<T, true> (args, data);
     } else {
         set_input_attn_mask_impl<T, false>(args, data);
+    }
+}
+
+bool llama_kv_cache::muse38i_identity_prefix(uint32_t end) const {
+    const bool dynamic_prefix = muse38kn::enabled(27) && muse_gsq_fastpp() &&
+        muse_transfer && muse_lc_notify && layers.size() == muse38kn_kv::full_layers &&
+        type_k() == GGML_TYPE_Q4_0 && type_v() == GGML_TYPE_Q4_0 && muse_short_rows <= 65536;
+    return !other && !v_trans && n_stream == 1 && seq_to_stream[0] == 0 &&
+            (muse_short_rows == 65536 || dynamic_prefix) &&
+            swa_type == LLAMA_SWA_TYPE_NONE && hparams.n_pos_per_embd() == 1 &&
+            hparams.f_max_alibi_bias == 0.f && end <= v_cells.front().size() &&
+            v_cells.front().seq_zero_is_identity_prefix(end);
+}
+
+bool llama_kv_cache::muse38j_tree_mask(int32_t * desc, const llama_ubatch & batch,
+                                           const slot_info & slots, uint32_t n_kv) const {
+    if (other || v_trans || n_stream != 1 || seq_to_stream[0] != 0 || hidraft_count ||
+            swa_type != LLAMA_SWA_TYPE_NONE || hparams.n_pos_per_embd() != 1 ||
+            hparams.use_alibi || hparams.f_max_alibi_bias != 0.f ||
+            !muse_branches.owner || batch.n_pos != 1 || batch.n_seqs_unq != 1 ||
+            batch.is_mixed() || !batch.pos || !batch.seq_id || !batch.n_seq_id ||
+            batch.n_tokens != uint32_t(muse_branches.width) || slots.strm.size() != 1 ||
+            slots.strm[0] != 0 || slots.idxs.size() != 1 || slots.idxs[0].size() != batch.n_tokens) {
+        return false;
+    }
+    const int width = muse_branches.width;
+    const llama_pos history = muse_branches.position[0];
+    for (int i = 0; i < width; ++i) {
+        if (batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != 0 || batch.pos[i] != history + i) {
+            return false;
+        }
+    }
+    const auto * physical = slots.idxs[0].data();
+    return muse38j::plan_tree_mask(desc, width, history, int(n_kv), physical, muse_branches.parent) &&
+            v_cells.front().seq_zero_has_identity_history(uint32_t(history), physical, uint32_t(width));
+}
+
+bool llama_kv_cache::muse38j_tree_mapped(uint32_t il, uint32_t n_kv) const {
+    const auto entry = map_layer_ids.find(il);
+    if (entry == map_layer_ids.end() || muse_short_view(n_kv)) return false;
+    const auto & layer = layers.at(entry->second);
+    for (const auto * tensor : {layer.key(false), layer.val(false)}) {
+        if (!tensor || !tensor->buffer || !ggml_is_contiguous(tensor) ||
+                std::strcmp(ggml_backend_buffer_name(tensor->buffer), "CUDA0_Mapped_KV") != 0) return false;
+    }
+    return true;
+}
+
+bool llama_kv_cache::muse_tree_resident(uint32_t il, uint32_t n_kv, ggml_backend_dev_t dev) const {
+    if (!dev || v_trans || n_stream != 1) return false;
+    const auto entry = map_layer_ids.find(il);
+    if (entry == map_layer_ids.end()) return false;
+    const auto & layer = layers.at(entry->second);
+    const bool use_prefix = muse_short_view(n_kv);
+    const auto type = ggml_backend_dev_buffer_type(dev);
+    const auto * key = layer.key(use_prefix);
+    const auto * value = layer.val(use_prefix);
+    if (!key || !value || key->type != value->type ||
+            (key->type != GGML_TYPE_Q4_0 && key->type != GGML_TYPE_Q8_0)) {
+        return false;
+    }
+    for (const auto * tensor : {key, value}) {
+        if (!tensor->buffer || ggml_backend_buffer_get_type(tensor->buffer) != type ||
+                !ggml_is_contiguous(tensor)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void llama_kv_cache::set_input_muse_visibility(ggml_tensor * dst, const llama_ubatch * batch, int cache) const {
+    muse_branches.check(batch);
+    GGML_ASSERT((muse_branches.ready & (2 << cache)) && hparams.n_pos_per_embd() == 1 &&
+                hparams.f_max_alibi_bias == 0 && (swa_type == LLAMA_SWA_TYPE_NONE || swa_type == LLAMA_SWA_TYPE_STANDARD));
+    GGML_ASSERT(dst && dst->type == GGML_TYPE_I32 && ggml_is_contiguous(dst) &&
+                ggml_backend_buffer_is_host(dst->buffer));
+    const llama_seq_id seq = batch->seq_id[0][0];
+    const auto & cells = v_cells.at(seq_to_stream[seq]);
+    const int64_t keys = dst->ne[0] - 2;
+    GGML_ASSERT(keys >= 0 && static_cast<uint64_t>(keys) <= cells.size());
+    auto * visibility = static_cast<uint32_t *>(dst->data) + 2;
+    const muse_visibility::tree tree(muse_branches.parent, muse_branches.depth, muse_branches.width,
+                                     muse_branches.position[0]);
+    const uint32_t window = swa_type == LLAMA_SWA_TYPE_STANDARD ? n_swa : 0;
+    for (int64_t j = 0; j < keys; ++j) {
+        visibility[j] = !cells.is_empty(j) && cells.seq_has(j, seq) ? tree.history(cells.pos_get(j), window) : 0;
+    }
+    for (int j = 0; j < muse_branches.width; ++j) {
+        visibility[muse_branches.slots[cache][j]] = tree.ancestors[j];
     }
 }
 
@@ -2113,12 +3037,47 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.hidraft_floor    =*/ hidraft_floor,
+            /*.hidraft_positions=*/ hidraft_staged.data(),
+            /*.hidraft_count    =*/ hidraft_count,
+            /*.draft_question =*/ muse38i::draft::question_hint_for_cache(this),
         };
 
         if (dst->type == GGML_TYPE_F16) {
             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+        }
+
+        static const bool validate_question = muse38g::flag_one("MUSE_38I_VALIDATE");
+        static const bool validate_second = muse38g::flag_one("MUSE_38J_VALIDATE");
+        const bool second_pass = args.draft_question.second != nullptr;
+        if (args.draft_question.first >= 0 && (second_pass ? validate_second : validate_question)) {
+            static thread_local bool verified[2] = {};
+            if (!verified[second_pass]) {
+                const auto & cells = v_cells[0];
+                int biased = 0;
+                int question = 0;
+                GGML_ASSERT(n_stream == 1 && swa_type != LLAMA_SWA_TYPE_NONE);
+                for (int64_t col = 0; col < n_kv; ++col) {
+                    const float value = dst->type == GGML_TYPE_F16
+                            ? ggml_fp16_to_fp32(static_cast<const ggml_fp16_t *>(dst->data)[col])
+                            : static_cast<const float *>(dst->data)[col];
+                    if (!std::isfinite(value)) continue;
+                    const int32_t row = rows ? rows[col] : int32_t(col);
+                    GGML_ASSERT(row >= 0 && !cells.is_empty(row));
+                    const bool history = cells.pos_get(row) < args.draft_question.first;
+                    const float expected = history ? args.draft_question.history_bias : 0.0f;
+                    GGML_ASSERT(value == expected);
+                    biased += history;
+                    question += !history;
+                }
+                if (biased > 0 && question > 0) {
+                    LLAMA_LOG_INFO("Muse %s verified DFlash question mask: %d history rows at %.1f, %d question/block rows\n",
+                            second_pass ? "38j second pass" : "38i", biased, args.draft_question.history_bias, question);
+                    verified[second_pass] = true;
+                }
+            }
         }
 
         //const int64_t t_end = ggml_time_us();
@@ -2613,6 +3572,8 @@ void llama_kv_cache::state_read_sinfo(
   llama_state_seq_flags   flags,
       slot_info_vec_t *   sinfos_out,
 const slot_info_vec_t *   sinfos_in) {
+    // State restore and error recovery write into the full physical cache.
+    muse_select_cache(0);
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2622,9 +3583,11 @@ const slot_info_vec_t *   sinfos_in) {
         return;
     }
 
+    hidraft_reset();
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
 
+    muse_lc_dirty(0, -1);
     if (sinfos_out) {
         sinfos_out->assign(n_stream, slot_info{});
     }
@@ -2679,6 +3642,13 @@ const slot_info_vec_t *   sinfos_in) {
             (*sinfos_out)[s] = sinfo;
         }
     }
+    if (hidraft_available()) {
+        static const bool logged = [] {
+            LLAMA_LOG_INFO("HiDraft restored resident draft KV. Historical rows will be captured from new injections.\n");
+            return true;
+        }();
+        (void) logged;
+    }
 }
 
 void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const {
@@ -2732,7 +3702,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
-        auto * k = layer.k_stream[cr.strm];
+        auto * k = muse_short_active ? layer.short_k : layer.k_stream[cr.strm];
 
         // Write key type
         const int32_t k_type_i = (int32_t) k->type;
@@ -2756,7 +3726,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
-            auto * v = layer.v_stream[cr.strm];
+            auto * v = muse_short_active ? layer.short_v : layer.v_stream[cr.strm];
             if (!v) {
                 continue;
             }
@@ -2818,10 +3788,12 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in) {
     auto & cells = v_cells[strm];
     auto & head  = v_heads[strm];
+    const uint32_t slot_limit = hidraft_floor ? hidraft_floor :
+            (muse38j_second_floor ? muse38j_second_floor : cells.size());
 
     if (dest_seq_id != -1) {
         // single sequence
-        if (cell_count > cells.size()) {
+        if (cell_count > slot_limit) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
             return false;
         }
@@ -2898,7 +3870,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             for (uint32_t i = 0; i < cell_count; ++i) {
                 const uint32_t idx = sinfo.idxs[0][i];
 
-                if (idx >= cells.size() || !cells.is_empty(idx)) {
+                if (idx >= slot_limit || !cells.is_empty(idx)) {
                     LLAMA_LOG_ERROR("%s: cell %u of the mirrored slot layout is not free\n", __func__, idx);
                     return false;
                 }
@@ -2937,7 +3909,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     } else {
         // whole KV cache restore
 
-        if (cell_count > cells.size()) {
+        if (cell_count > slot_limit) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
             return false;
         }
@@ -2993,15 +3965,44 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     return true;
 }
 
-bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
-    auto & cells = v_cells[strm];
+void llama_kv_cache::state_validate_text_sequence(llama_io_read_i & io, llama_seq_id seq_id,
+        uint32_t position_limit, uint32_t n_vocab) const {
+    using muse38kn_slot::require;
+    if (other) {
+        return;
+    }
+    require(seq_id >= 0 && size_t(seq_id) < seq_to_stream.size(), "invalid shared KV destination sequence");
+    const uint32_t stream = seq_to_stream[seq_id];
+    const uint32_t slot_limit = hidraft_floor ? hidraft_floor :
+            (muse38j_second_floor ? muse38j_second_floor : v_cells[stream].size());
+
+    uint32_t saved_streams;
+    io.read(&saved_streams, sizeof(saved_streams));
+    require(saved_streams == n_stream, "shared KV stream count does not match");
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        uint32_t cells;
+        io.read(&cells, sizeof(cells));
+        if (cells == 0) {
+            continue;
+        }
+        require(s == stream && cells <= slot_limit, "invalid shared KV stream or cell count");
+        muse38kn_slot::validate_text_cells(io, cells, position_limit, n_vocab, has_cell_ext());
+        require(state_read_data(io, stream, cells, {}, true), "shared KV tensor layout does not match");
+    }
+}
+
+bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,
+        const slot_info & sinfo, bool contiguous_only) const {
+    const auto & cells = v_cells[strm];
 
     // batch the scatter reads per contiguous run of destination indices
     // from inclusive, to exclusive - same convention as cell_ranges_t
     // contiguous cells yield a single run covering the whole block
     struct cell_run { uint32_t from; uint32_t to; };
     std::vector<cell_run> runs;
-    if (cell_count > 0) {
+    if (contiguous_only && cell_count > 0) {
+        runs.push_back({0, cell_count});
+    } else if (cell_count > 0) {
         const auto & idxs = sinfo.idxs[0];
         uint32_t i0 = 0;
         while (i0 < cell_count) {
@@ -3334,9 +4335,23 @@ bool llama_kv_cache_context::apply() {
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
-    n_kv      = kv->get_n_kv(sinfos[i_cur]);
+    const uint32_t prefill = ubatches[i_cur].n_tokens >= 64 && ubatches.size() > 1
+            ? uint32_t(ubatches.size() * ubatches.front().n_tokens) : 0;
+    n_kv      = kv->get_n_kv(sinfos[i_cur], prefill, &ubatches[i_cur]);
+    kv->muse_select_cache(n_kv);
+    // Use the physical SET_ROWS destinations after allocation and before graph execution.
+    const auto & ids = sinfos[i_cur].idxs;
+    if (ids.size() == 1 && !ids.front().empty()) {
+        const auto & slots = ids.front();
+        const auto lo_hi = std::minmax_element(slots.begin(), slots.end());
+        kv->muse_lc_dirty(int(*lo_hi.first), int(*lo_hi.second - *lo_hi.first + 1));
+        if (*lo_hi.second - *lo_hi.first + 1 == slots.size()) {
+            kv->muse_lc_match(int(*lo_hi.first), int(slots.size()), int(n_kv));
+        }
+    }
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
 
+    kv->muse38j_anchor(sinfos[i_cur], ubatches[i_cur]);
     return true;
 }
 
@@ -3383,11 +4398,11 @@ ggml_tensor * llama_kv_cache_context::get_v_scale(int32_t il) const {
 }
 
 ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {
-    return kv->cpy_k(ctx, k_cur, k_idxs, il, sinfos[i_cur]);
+    return kv->cpy_k(ctx, k_cur, k_idxs, il, sinfos[i_cur], n_kv);
 }
 
 ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const {
-    return kv->cpy_v(ctx, v_cur, v_idxs, il, sinfos[i_cur]);
+    return kv->cpy_v(ctx, v_cur, v_idxs, il, sinfos[i_cur], n_kv);
 }
 
 ggml_tensor * llama_kv_cache_context::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
@@ -3416,6 +4431,98 @@ void llama_kv_cache_context::set_input_k_idxs(ggml_tensor * dst, const llama_uba
 
 void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]);
+}
+
+bool llama_kv_cache_context::muse38kn_resident_prefill() const {
+    return status == LLAMA_MEMORY_STATUS_SUCCESS && kv && ubatches.size() == 1 &&
+           sinfos.size() == 1 && ubatches[0].n_tokens == 512 && kv->muse38kn_resident_prefill(sinfos[0]);
+}
+
+bool llama_kv_cache_context::plan_muse38i_prefill() {
+    if (ubatches.empty() || sinfos.size() != ubatches.size() ||
+            kv->type_k() != kv->type_v() ||
+            (kv->type_k() != GGML_TYPE_Q4_0 && kv->type_k() != GGML_TYPE_Q8_0)) {
+        return false;
+    }
+    const auto & first = ubatches.front();
+    if (!first.pos || first.pos[0] < 262144 ||
+            !kv->muse38i_identity_prefix(static_cast<uint32_t>(first.pos[0]))) {
+        return false;
+    }
+    int32_t pos = first.pos[0];
+    for (size_t b = 0; b < ubatches.size(); ++b) {
+        const auto & batch = ubatches[b];
+        const auto & slots = sinfos[b];
+        if (batch.n_tokens != 256 || batch.n_pos != 1 || batch.n_seqs_unq != 1 ||
+                batch.is_mixed() || !batch.token || !batch.pos || !batch.n_seq_id || !batch.seq_id ||
+                slots.strm.size() != 1 || slots.strm[0] != 0 ||
+                slots.idxs.size() != 1 || slots.idxs.front().size() != batch.n_tokens ||
+                pos > 1048576 - static_cast<int32_t>(batch.n_tokens)) {
+            return false;
+        }
+        for (uint32_t i = 0; i < batch.n_tokens; ++i, ++pos) {
+            if (batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != 0 ||
+                    batch.pos[i] != pos || slots.idxs.front()[i] != static_cast<uint32_t>(pos)) {
+                return false;
+            }
+        }
+    }
+    muse38i_prefill_planned = true;
+    return true;
+}
+
+void llama_kv_cache_context::set_input_muse38i_prefill(ggml_tensor * dst, const llama_ubatch & ubatch) const {
+    GGML_ASSERT(muse38i_prefill_planned && dst->type == GGML_TYPE_I32 &&
+                dst->ne[0] == ubatch.n_tokens && ggml_is_contiguous(dst) &&
+                ggml_backend_buffer_is_host(dst->buffer));
+    const llama_pos end = ubatch.pos[ubatch.n_tokens - 1] + 1;
+    GGML_ASSERT(end > 0 && end <= n_kv && kv->muse38i_identity_prefix(uint32_t(end)));
+    ggml_backend_tensor_set(dst, ubatch.pos, 0, sizeof(int32_t)*ubatch.n_tokens);
+}
+
+bool llama_kv_cache_context::muse38j_tree_mapped(uint32_t il) const {
+    return kv->muse38j_tree_mapped(il, n_kv);
+}
+
+bool llama_kv_cache_context::muse38j_tree_mask(int32_t * desc, const llama_ubatch & batch) const {
+    return !ubatches.empty() && kv->muse38j_tree_mask(desc, batch, sinfos[i_cur], n_kv);
+}
+
+void llama_kv_cache_context::set_input_muse38j_tree_mask(ggml_tensor * dst, const llama_ubatch & batch) const {
+    int32_t desc[muse38j::tree_mask_words(16)];
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && dst->ne[0] == muse38j::tree_mask_words(batch.n_tokens) &&
+                ggml_is_contiguous(dst) && ggml_backend_buffer_is_host(dst->buffer));
+    GGML_ASSERT(muse38j_tree_mask(desc, batch));
+    ggml_backend_tensor_set(dst, desc, 0, ggml_nbytes(dst));
+
+    if (muse38j::validate_tree_mask()) {
+        static thread_local bool checked[2] = {};
+        const int width = int(batch.n_tokens);
+        if (!checked[width == 16]) {
+            const auto & slots = sinfos[i_cur].idxs[0];
+            for (int query = 0; query < width; ++query) {
+                for (int row = desc[0]; row < n_kv; ++row) {
+                    bool visible = false;
+                    for (int node = query; node >= 0; node = muse_branches.parent[node]) {
+                        visible |= slots[node] == uint32_t(row);
+                    }
+                    GGML_ASSERT(muse38j::tree_mask_bits(desc, width, row, query) == (visible ? 0 : muse38j::tree_drop));
+                }
+            }
+            LLAMA_LOG_INFO("Muse 38j compact verification tree descriptor validated nq=%d nkv=%d bytes=%zu\n",
+                    width, n_kv, ggml_nbytes(dst));
+            checked[width == 16] = true;
+        }
+    }
+}
+
+bool llama_kv_cache_context::muse_tree_resident(uint32_t il, ggml_backend_dev_t dev) const {
+    return kv->muse_tree_resident(il, n_kv, dev);
+}
+
+void llama_kv_cache_context::set_input_muse_visibility(ggml_tensor * dst, const llama_ubatch * batch, int cache) const {
+    GGML_ASSERT(dst->ne[0] == get_n_kv() + 2);
+    kv->set_input_muse_visibility(dst, batch, cache);
 }
 
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {

@@ -1,0 +1,47 @@
+name: Rebase on Upstream
+
+on:
+  schedule:
+    - cron: "0 */6 * * *" # every 6 hours (UTC)
+  workflow_dispatch: # allows manual runs from the Actions tab
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rebase-upstream
+  cancel-in-progress: false
+
+jobs:
+  rebase:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v6
+        with:
+          ref: master
+          fetch-depth: 0 # full history is required for rebasing
+          token: ${{ secrets.REBASE_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Fetch upstream and rebase
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/ggml-org/llama.cpp.git
+          git fetch upstream master
+
+          # Skip if upstream has no new commits relative to HEAD
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "Already up to date with upstream/master."
+            exit 0
+          fi
+
+          if git rebase upstream/master; then
+            git push --force-with-lease origin master
+          else
+            git rebase --abort
+            echo "::error::Rebase hit conflicts; resolve locally."
+            exit 1
+          fi

@@ -1,4 +1,5 @@
 #include "llama-sampler.h"
+#include "llama-ext.h"
 
 #include "llama-impl.h"
 #include "llama-vocab.h"
@@ -4317,6 +4318,41 @@ void llama_sampler_copy(const struct llama_sampler * src, struct llama_sampler *
     dst->ctx = tmp->ctx;
     tmp->ctx = nullptr;
     delete tmp;
+}
+
+bool llama_muse_dist_uniform(llama_sampler * chain, bool advance, double & uniform) {
+    if (!chain || chain->iface != &llama_sampler_chain_i) return false;
+    const int count = llama_sampler_chain_n(chain);
+    if (count <= 0) return false;
+    auto * tail = llama_sampler_chain_get(chain, count - 1);
+    if (!tail || tail->iface != &llama_sampler_dist_i) return false;
+    auto & rng = static_cast<llama_sampler_dist *>(tail->ctx)->rng;
+    std::uniform_real_distribution<double> draw(0.0, 1.0);
+    if (advance) {
+        uniform = draw(rng);
+    } else {
+        auto probe = rng;
+        uniform = draw(probe);
+    }
+    return true;
+}
+
+int llama_muse_penalty_history(llama_sampler * chain, llama_token * out, int capacity, int & window) {
+    if (!chain || chain->iface != &llama_sampler_chain_i || !out || capacity < 0) return -1;
+    const llama_sampler_penalties * found = nullptr;
+    const int count = llama_sampler_chain_n(chain);
+    for (int i = 0; i < count; ++i) {
+        const auto * sampler = llama_sampler_chain_get(chain, i);
+        if (sampler->iface == &llama_sampler_penalties_i) {
+            if (found) return -1;
+            found = static_cast<const llama_sampler_penalties *>(sampler->ctx);
+        }
+    }
+    if (!found || found->penalty_last_n > capacity || found->prev.size() > size_t(capacity)) return -1;
+    window = found->penalty_last_n;
+    const int size = int(found->prev.size());
+    for (int i = 0; i < size; ++i) out[i] = found->prev.rat(size-i-1);
+    return size;
 }
 
 // utils

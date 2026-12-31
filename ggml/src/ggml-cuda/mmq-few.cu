@@ -5,6 +5,7 @@
 #include "common-math.cuh"
 #include "mmq-few.cuh"
 #include "convert.cuh"
+#include "muse-38kn-weight-transfer.cuh" 
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "mmvf.cuh"
@@ -2020,6 +2021,62 @@ static bool mmq_few_use_fp4(const ggml_type type, const ggml_prec prec_requested
     return ggml_cuda_mmq_get_prec_src1(type, prec_requested == GGML_PREC_UNDEFINED ? GGML_PREC_Q8 : prec_requested, cc) == GGML_PREC_Q4;
 }
 
+#include "muse-38f-dispatch.cuh"
+#include "muse-38f-few.cuh"
+#include "muse-next/verify/head-route.cuh"
+
+template<int Groups, int Tiles>
+static void muse38kn_launch_head_few(const void * w, const int4 * x, float * out, int k, int m, int n,
+        muse_verify::head_transform transform, muse_verify::winner * tiles, cudaStream_t stream,
+        bool in_registers) {
+    const dim3 block(WARP_SIZE, MMQ_FEW_NWARPS);
+    const int grid = m/(MMQ_FEW_NROWS*Tiles);
+    if (in_registers) {
+        muse_38f_few::project<GGML_TYPE_IQ4_XS, Groups, Tiles, true, true><<<grid, block, 0, stream>>>(
+            static_cast<const char *>(w), x, out, k/QK_K, m, n, transform, tiles);
+    } else {
+        muse_38f_few::project<GGML_TYPE_IQ4_XS, Groups, Tiles, false, true><<<grid, block, 0, stream>>>(
+            static_cast<const char *>(w), x, out, k/QK_K, m, n, transform, tiles);
+    }
+}
+
+bool muse38kn_head_project_few(ggml_backend_cuda_context & ctx, const ggml_tensor * mat,
+        ggml_tensor * out, muse_verify::head_transform transform, muse_verify::winner * tiles) {
+    const auto * w = mat->src[0];
+    const auto * x = mat->src[1];
+    if (!muse_38f::canonical(ctx, w, x, mat) || w->type != GGML_TYPE_IQ4_XS ||
+        ggml_get_src_scale(mat, 0) || !mmq_few_is_constant(w) ||
+        w->ne[0] != 6656 || w->ne[1] != muse_verify::vocabulary ||
+        x->ne[1] < 6 || x->ne[1] > muse_verify::head_max_cols ||
+        !ggml_cuda_should_use_mmq_few(w, x, nullptr, mat, ggml_cuda_info().devices[0].cc)) {
+        return false;
+    }
+
+    const int k = int(w->ne[0]), m = int(w->ne[1]), n = int(x->ne[1]);
+    const int groups = mmq_few_ncg(n);
+    const int nmt = mmq_few_nmt(w->type, groups, m, false);
+    const int stage = mmq_few_nunits_stage(w->type, groups, nmt, false);
+    if (m % (MMQ_FEW_NROWS*nmt) || k % (QK_K*stage)) return false;
+
+    auto stream = ctx.stream();
+    ggml_cuda_pool_alloc<int4> act(ctx.pool(), size_t(k/QK_K)*groups*MMQ_FEW_Q8_1_INT4);
+    quantize_mmq_few_q8_1_cuda(x->data, x->type, act.get(), mmq_few_ds_layout(w->type),
+        false, k, k, int64_t(k)*n, int64_t(k)*n, n, 1, 1, stream);
+    CUDA_CHECK(cudaGetLastError());
+    auto * y = static_cast<float *>(out->data);
+    const bool in_registers = muse38g::enabled("MUSE_38G_REGISTER") && ggml_cuda_is_aligned(w, 8);
+    if (groups == 1) {
+        muse38kn_launch_head_few<1, 1>(w->data, act.get(), y, k, m, n, transform, tiles, stream, in_registers);
+    } else if (nmt == 2) {
+        muse38kn_launch_head_few<2, 2>(w->data, act.get(), y, k, m, n, transform, tiles, stream, in_registers);
+    } else {
+        muse38kn_launch_head_few<2, 1>(w->data, act.get(), y, k, m, n, transform, tiles, stream, in_registers);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    muse_38f::audit(w, n, "fused-few-iq4-head");
+    return true;
+}
+
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -2030,6 +2087,8 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     GGML_ASSERT(nb10 == ggml_type_size(src1->type));
     GGML_ASSERT(nb0  == ggml_type_size(dst->type));
     GGML_ASSERT(ne00 % QK_K == 0);
+    const bool native = muse38kn_weight::live(src0);
+    GGML_ASSERT(!native || (!ids && !fusion && muse38kn_weight::mmq_eligible(src0, src1, dst)));
 
     if (mmq_few_use_hip(ggml_cuda_info().devices[ctx.device].cc)) {
         GGML_ASSERT(!ids && !fusion);
@@ -2105,7 +2164,25 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         } else {
             quantize_mmq_few_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(src0->type), src0->type == GGML_TYPE_NVFP4,
                 ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, ne12, ne13, stream);
+            if (!fusion && (src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_Q3_K) &&
+                muse_38f::canonical(ctx, src0, src1, dst) &&
+                muse_38f_few_project(ctx, src0, src1, dst, src1_q.get(), ncg, stream)) {
+                muse_38f::audit(src0, int(ne11), "few-mma");
+                return;
+            }
         }
+    }
+
+    // Uncommon tails and input strides use the same canonical Few-row kernel.
+    ggml_cuda_pool_alloc<uint32_t> original(ctx.pool());
+    ggml_tensor logical{};
+    if (native) {
+        original.alloc(ggml_nbytes(src0)/sizeof(uint32_t));
+        muse38kn_weight::unpack(src0, original.get(), stream);
+        logical = *src0;
+        logical.data = original.get();
+        logical.extra = nullptr;
+        src0 = &logical;
     }
 
     switch (src0->type) {

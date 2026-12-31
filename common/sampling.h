@@ -33,6 +33,13 @@
 //
 
 struct common_sampler;
+bool common_sampler_muse_plain(const common_sampler * smpl);
+bool common_sampler_muse_verify_greedy(const common_sampler * smpl);
+bool common_sampler_muse_verify_device_commit(const common_sampler * smpl, int max_internal_accepts);
+bool common_sampler_muse_reasoning(const common_sampler * smpl);
+bool common_sampler_muse_can_recover(const common_sampler * smpl);
+bool common_sampler_muse_can_accept_gpu(common_sampler * smpl, llama_context * ctx, int row, llama_token id);
+bool common_sampler_muse_accept_gpu_commit(common_sampler * smpl, llama_context * ctx, llama_token id);
 
 // llama_sampler API overloads
 
@@ -67,6 +74,9 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 //
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
 
+// One step of optional repetition recovery on a private sampler buffer.
+llama_token common_sampler_sample_recover(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first, llama_token blocked);
+
 // generalized version of common_sampler_sample
 //
 // will cross-reference the sampled tokens with a batch of draft tokens and accept those that match
@@ -84,6 +94,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 // returns at least 1 token, up to idxs.size()
 //
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first = false);
+
+std::vector<llama_token> common_sampler_sample_and_accept_n_greedy(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft);
 
 // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);

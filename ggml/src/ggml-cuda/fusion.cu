@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
+#include "muse-38kn-weight.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
@@ -134,7 +135,8 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
 
     GGML_ASSERT(ffn_up && ffn_gate && glu);
 
-    if (!is_mul_mat && !is_mul_mat_id) {
+    if ((!is_mul_mat && !is_mul_mat_id) ||
+        muse38kn_weight::live(ffn_up->src[0]) || muse38kn_weight::live(ffn_gate->src[0])) {
         return false;
     }
 
@@ -238,7 +240,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
 }
 
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
-    ggml_tensor *       src0 = tensor->src[0];
+    ggml_tensor * src0 = tensor->src[0];
+    if (muse38kn_weight::live(src0)) {
+        return false;
+    }
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 

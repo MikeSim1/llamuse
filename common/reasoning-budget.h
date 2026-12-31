@@ -12,7 +12,7 @@ enum common_reasoning_budget_state {
     REASONING_BUDGET_COUNTING,     // counting down tokens
     REASONING_BUDGET_FORCING,      // forcing budget message + end sequence
     REASONING_BUDGET_WAITING_UTF8, // budget exhausted, waiting for UTF-8 completion
-    REASONING_BUDGET_DONE,         // passthrough forever
+    REASONING_BUDGET_DONE,         // passthrough while watching for another start sequence
 };
 
 // Creates a reasoning budget sampler that limits token generation inside a
@@ -23,7 +23,7 @@ enum common_reasoning_budget_state {
 //   COUNTING:     counting down remaining tokens, watching for a natural end sequence
 //   WAITING_UTF8: budget exhausted, allowing tokens to complete a UTF-8 sequence
 //   FORCING:      forces forced_tokens token-by-token (all other logits -> -inf)
-//   DONE:         passthrough forever
+//   DONE:         passthrough until a new reasoning block begins
 //
 // Parameters:
 //   vocab          - vocabulary (used for UTF-8 boundary detection; can be nullptr)
@@ -42,6 +42,10 @@ struct llama_sampler * common_reasoning_budget_init(
         common_reasoning_budget_state     initial_state = REASONING_BUDGET_IDLE);
 
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl);
+
+// Whether the sampler is guaranteed to leave logits intact through all rows
+// of a greedy branch, including the row after the final internal acceptance.
+bool common_reasoning_budget_allows_greedy_rows(const struct llama_sampler * smpl, int max_internal_accepts);
 
 // The end sequence that transitioned the sampler to DONE, or nullptr if none
 // was recorded. Cleared when a new start sequence re-arms the sampler.

@@ -3,6 +3,8 @@
 #include "common-fastdiv.cuh"
 #include "set-rows.cuh"
 #include "cpy-utils.cuh"
+#include "muse-38g-mixed.cuh"
+#include <cstdlib>
 
 typedef void (*set_rows_kernel_t)(const char * src, char * dst);
 
@@ -83,6 +85,47 @@ static __global__ void k_set_rows_quant(const src_t * __restrict__ src0,
     GGML_UNUSED(ne13);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Decode writes only a handful of rows. Cooperate across a warp to
+// quantize each 32-value block rather than walking it on one lane.
+template<class Idx, class Block>
+static __global__ void muse_kv_write(const float * __restrict__ input,
+        const Idx * __restrict__ rows, Block * __restrict__ output,
+        int64_t src_stride, int64_t dst_stride) {
+    const int lane=threadIdx.x;
+    const int ib=blockIdx.x*4+threadIdx.y;
+    const int row=blockIdx.y;
+    ggml_cuda_pdl_sync();
+    const float x=input[row*src_stride+ib*32+lane];
+    auto & dst=output[int64_t(rows[row])*dst_stride+ib];
+    float peak=fmaxf(fabsf(x),0.f);
+#if __CUDA_ARCH__ >= 800
+    peak=__uint_as_float(__reduce_max_sync(0xffffffffu,__float_as_uint(peak)));
+#else
+#pragma unroll
+    for (int i=16;i>0;i/=2) peak=fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,i));
+#endif
+    if constexpr (std::is_same_v<Block,block_q8_0>) {
+        const float d=peak/127;
+        const float id=d ? 1.0f/d : 0.f;
+        if (!lane) dst.d=d;
+        dst.qs[lane]=roundf(x*id);
+    } else {
+        // The scalar Q4_0 encoder uses the first signed maximum on a tie.
+        const unsigned tied=__ballot_sync(0xffffffffu,fabsf(x)==peak);
+        const int first=max(0,__ffs(tied)-1);
+        const float chosen=__shfl_sync(0xffffffffu,x,first);
+        const float d=(peak>0.f ? chosen : 0.f)/-8;
+        const float id=d ? 1.0f/d : 0.f;
+        if (!lane) dst.d=d;
+        const float raw=x*id;
+        const int lo=min(15,(int8_t)(raw+8.5f));
+        const int hi=__shfl_xor_sync(0xffffffffu,lo,16);
+        if (lane<16) dst.qs[lane]=lo|(hi<<4);
+    }
+}
+#endif
+
 // Template dispatch function for quantized set_rows
 template<typename src_t, typename idx_t, typename block_type, int qk, void (*quantize_func)(const float*, block_type*)>
 static void set_rows_cuda_quant(
@@ -109,6 +152,21 @@ static void set_rows_cuda_quant(
     const int64_t s1  = nb1;
     const int64_t s2  = nb2;
     const int64_t s3  = nb3;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (std::is_same_v<src_t,float> && qk==32 &&
+            (std::is_same_v<block_type,block_q8_0> || std::is_same_v<block_type,block_q4_0>)) {
+        static const bool enabled=std::getenv("MUSE_KV_WRITE")!=nullptr;
+        if (enabled && ne00>=128 && ne00<=2048 && ne00%128==0 && ne01>=1 && ne01<=512 &&
+            ne02==1 && ne03==1 && ne10==ne01 && ne11==1 && ne12==1 && ne13==1 &&
+            nb10==sizeof(idx_t) && nb1%sizeof(block_type)==0 && nb01%sizeof(float)==0) {
+            muse_kv_write<<<dim3(ne00/128,ne01),dim3(32,4),0,stream>>>(
+                    src0_d,src1_d,dst_d,s01,nb1/sizeof(block_type));
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+#endif
 
     if (ne_total > 0 && ne00 > 0 && ne01 > 0 && ne02 > 0 && ne11 > 0 && ne12 > 0) {
         const uint3 ne00_fd = init_fastdiv_values((uint32_t) ne00);
@@ -423,4 +481,7 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     } else {
         GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    muse_38g_mixed::capture_write(ctx, dst);
+#endif
 }

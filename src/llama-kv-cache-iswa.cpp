@@ -3,6 +3,9 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-model.h"
+#include "llama-context.h"
+#include "muse-38g.h"
+#include "muse-hidraft.h"
 
 #include <algorithm>
 #include <cassert>
@@ -276,6 +279,74 @@ llama_kv_cache * llama_kv_cache_iswa::get_swa() const {
     return kv_swa.get();
 }
 
+static llama_kv_cache * hidraft_cache(llama_context * ctx, bool swa) {
+    if (!ctx || !muse38g::enabled("MUSE_38G_HIDRAFT")) {
+        return nullptr;
+    }
+    auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(ctx->get_memory());
+    return iswa ? (swa ? iswa->get_swa() : iswa->get_base()) : nullptr;
+}
+
+static thread_local uint64_t hidraft_request = 0;
+
+extern "C" void muse_38g_hidraft_set_request(llama_context * target, uint64_t request) {
+    hidraft_request = request;
+    if (auto * cache = hidraft_cache(target, false)) {
+        cache->hidraft_set_request(request);
+    }
+}
+
+extern "C" bool muse_38g_hidraft_available(llama_context * draft) {
+    const auto * cache = hidraft_cache(draft, true);
+    return cache && cache->hidraft_available();
+}
+
+extern "C" void muse_38g_hidraft_archive(
+        llama_context * draft, llama_seq_id seq, llama_pos first, llama_pos end) {
+    if (auto * cache = hidraft_cache(draft, true)) {
+        try {
+            cache->hidraft_archive(draft, seq, first, end);
+        } catch (const std::bad_alloc &) {
+            LLAMA_LOG_WARN("%s: insufficient memory for historical draft rows\n", __func__);
+            cache->hidraft_disable();
+        }
+    }
+}
+
+static bool hidraft_stage(
+        llama_context * draft, llama_context * target, llama_seq_id seq, llama_pos anchor, bool prefetch) {
+    auto * history = hidraft_cache(draft, true);
+    auto * evidence = hidraft_cache(target, false);
+    if (!hidraft_request || !history || !evidence) {
+        return false;
+    }
+    std::array<llama_pos, muse_hidraft::max_evidence_pages> pages{};
+    const int count = evidence->hidraft_evidence(seq, anchor, pages.data(), int(pages.size()));
+    try {
+        return history->hidraft_stage(draft, seq, anchor, pages.data(), count, hidraft_request, prefetch);
+    } catch (const std::bad_alloc &) {
+        LLAMA_LOG_WARN("%s: insufficient memory for draft staging\n", __func__);
+        history->hidraft_unstage();
+        return false;
+    }
+}
+
+extern "C" bool muse_38g_hidraft_stage(
+        llama_context * draft, llama_context * target, llama_seq_id seq, llama_pos anchor) {
+    return hidraft_stage(draft, target, seq, anchor, false);
+}
+
+extern "C" void muse_38g_hidraft_prefetch(
+        llama_context * draft, llama_context * target, llama_seq_id seq, llama_pos anchor) {
+    hidraft_stage(draft, target, seq, anchor, true);
+}
+
+extern "C" void muse_38g_hidraft_unstage(llama_context * draft) {
+    if (auto * cache = hidraft_cache(draft, true)) {
+        cache->hidraft_unstage();
+    }
+}
+
 //
 // llama_kv_cache_iswa_context
 //
@@ -344,6 +415,11 @@ const llama_ubatch & llama_kv_cache_iswa_context::get_ubatch() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return ubatches[i_next];
+}
+
+bool llama_kv_cache_iswa_context::plan_muse38i_prefill() {
+    assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
+    return static_cast<llama_kv_cache_context *>(ctx_base.get())->plan_muse38i_prefill();
 }
 
 const llama_kv_cache_context * llama_kv_cache_iswa_context::get_base() const {

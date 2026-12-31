@@ -7,6 +7,7 @@
 #include "llama-hparams.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "muse-38g-overlap-batch.h"
 
 #include <cassert>
 #include <cstring>
@@ -1594,6 +1595,21 @@ void llama_batch_ext_free(llama_batch_ext * batch) {
 
 void llama_batch_ext_clear(llama_batch_ext * batch) {
     batch->clear();
+}
+
+// The overlap path owns a separate text-only batch. Reuse its sequence and
+// output metadata, and patch the actual token IDs once the tree is known.
+extern "C" LLAMA_API bool muse_38g_overlap_prepare_batch(llama_batch_ext * batch, llama_pos pos0, llama_token anchor, int32_t width);
+extern "C" LLAMA_API bool muse_38g_overlap_bind_batch(llama_batch_ext * batch, const llama_token * tokens, int32_t width);
+
+extern "C" LLAMA_API bool muse_38g_overlap_prepare_batch(
+        llama_batch_ext * batch, llama_pos first, llama_token anchor, int32_t count) {
+    return muse38g::prepare_verify_batch(batch, first, anchor, count);
+}
+
+extern "C" LLAMA_API bool muse_38g_overlap_bind_batch(
+        llama_batch_ext * batch, const llama_token * ids, int32_t count) {
+    return muse38g::bind_verify_batch(batch, ids, count);
 }
 
 int32_t llama_batch_ext_add(llama_batch_ext * batch, llama_seq_id seq_id) {

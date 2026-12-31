@@ -6,6 +6,8 @@
 #include "common-math.cuh"
 #include "mmvq-config.cuh"
 #include "convert.cuh"
+#include "mmvq.cuh"
+#include "muse-38kn-weight.cuh" 
 #include "quantize.cuh"
 #include "fusion.cuh"
 #include "unary.cuh"
@@ -264,7 +266,9 @@ static __global__ void ggml_cuda_mmvq_kernel(
     float tmp_gate[ncols_dst][rows_per_cuda_block] = {{0.0f}};
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
-    const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
+    const bool native = !has_fusion && !is_group && (stride_row_x & muse38kn_weight::mmvq_stride_flag);
+    const int row_stride = int(stride_row_x & ~muse38kn_weight::mmvq_stride_flag);
+    const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*row_stride;
 
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
@@ -278,7 +282,14 @@ static __global__ void ggml_cuda_mmvq_kernel(
             if (kbx_pf < blocks_per_row_x) {
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
-                    const size_t off = (size_t)((is_group ? row_offset[i] : kbx_offset + i*stride_row_x) + kbx_pf) * ggml_cuda_type_traits<type>::bs;
+                    int pf_block = (is_group ? row_offset[i] : kbx_offset + i*row_stride) + kbx_pf;
+                    if (native) {
+                        constexpr int blocks_per_unit = 256/qk;
+                        constexpr int group = muse38kn_weight::grouped_units(
+                            ggml_cuda_type_traits<type>::bs*blocks_per_unit)*blocks_per_unit;
+                        pf_block = muse38kn_weight::packed_block_index<group>(kbx_pf, row0 + i, row_stride);
+                    }
+                    const size_t off = (size_t) pf_block * ggml_cuda_type_traits<type>::bs;
                     ggml_cuda_prefetch_l2((const char *) vx + off);
                     if constexpr (has_fusion) {
                         if (use_gate) {
@@ -294,8 +305,14 @@ static __global__ void ggml_cuda_mmvq_kernel(
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], (is_group ? row_offset[i] : kbx_offset + i*stride_row_x) + kbx, kqs);
+                int block = (is_group ? row_offset[i] : kbx_offset + i*row_stride) + kbx;
+                if (native) {
+                    constexpr int blocks_per_unit = 256/qk;
+                    constexpr int group = muse38kn_weight::grouped_units(
+                        ggml_cuda_type_traits<type>::bs*blocks_per_unit)*blocks_per_unit;
+                    block = muse38kn_weight::packed_block_index<group>(kbx, row0 + i, row_stride);
+                }
+                tmp[j][i] += vec_dot_q_cuda(vx, &y[j*stride_col_y + kby], block, kqs);
                 if constexpr (has_fusion && !small_k) {
                     if (use_gate) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
@@ -1039,6 +1056,9 @@ bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+#include "muse-38f-dispatch.cuh"
+#include "muse-38f-iq1m.cuh" 
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -1162,10 +1182,22 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t stride_channel_y   = ids ? s11  : s12;
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+    const bool native = muse38kn_weight::live(src0);
+    GGML_ASSERT(!native || (!ids && !fusion && muse38kn_weight::mmq_eligible(src0, src1, dst)));
+
+    if (src0->type == GGML_TYPE_IQ1_M && !ids && !fusion && ne00 == 6656 &&
+        muse_38f::canonical(ctx, src0, src1, dst) &&
+        muse_38f::launch_iq1m_small(src0->data, src1_q8_1_d, static_cast<float *>(dst_d), int(ne01), native ? -int(s01) : int(s01),
+                                   int(stride_col_y), int(stride_col_dst), int(ncols_dst), stream)) {
+        muse_38f::audit(src0, int(ncols_dst), "iq1m-dp4a");
+        return;
+    }
 
     ggml_cuda_mmvq_switch_type(
         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
-        ne01,              ncols_dst,     ne0, s01, stride_col_y,     stride_col_dst,
+        ne01,              ncols_dst,     ne0,
+        native ? int(uint32_t(s01) | muse38kn_weight::mmvq_stride_flag) : int(s01),
+        stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
 }
